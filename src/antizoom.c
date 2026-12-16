@@ -56,6 +56,8 @@ static int   g_nMeet;
 static DWORD  g_workerId;
 static HANDLE g_worker;
 static BOOL  g_inMeeting, g_paused, g_engaged, g_shellFg, g_timerOn;
+static BOOL      g_switcherIntent, g_meetSeen;   /* seen: пользователь уже заходил в эту конференцию */
+static ULONGLONG g_placeUntil;
 static ULONGLONG g_watchUntil;
 static int       g_stuck;
 static ULONGLONG g_endSince, g_intentZoom, g_intentLaunch;
@@ -184,7 +186,7 @@ static void ensure_timer(void)
         if (g_timerOn) { KillTimer(g_main, TIMER_TICK); g_timerOn = FALSE; }
         return;
     }
-    SetTimer(g_main, TIMER_TICK, active ? 15 : 1000, NULL);
+    SetTimer(g_main, TIMER_TICK, active ? 15 : g_inMeeting && (!g_meetSeen || GetTickCount64() < g_placeUntil) ? 250 : 1000, NULL);
     g_timerOn = TRUE;
 }
 
@@ -218,6 +220,56 @@ static void give_focus_back(void)
     SetForegroundWindow(t);
     if (att) AttachThreadInput(me, ft, FALSE);
     ensure_timer();
+}
+
+static void push_back(HWND h);
+
+/* Перенести окно конференции на выбранный монитор, если оно не там. */
+static void place_on_monitor(HWND h)
+{
+    HMONITOR want = monitor_at(g_cfg.monitor);
+    if (!want || !IsWindowVisible(h) || IsIconic(h) ||
+        MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == want) return;
+    MONITORINFO mi = { .cbSize = sizeof mi };
+    if (!GetMonitorInfoW(want, &mi)) return;
+    BOOL zoomed = IsZoomed(h);
+    if (zoomed) ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+    int ww = mi.rcWork.right - mi.rcWork.left, wh = mi.rcWork.bottom - mi.rcWork.top;
+    int w = ww * 3 / 4, hh = wh * 3 / 4;
+    SetWindowPos(h, NULL, mi.rcWork.left + (ww - w) / 2, mi.rcWork.top + (wh - hh) / 2, w, hh,
+                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS);
+    /* пользователь сам вошёл в конференцию и ждёт её развёрнутой */
+    if (zoomed && g_engaged) ShowWindowAsync(h, SW_MAXIMIZE);
+}
+
+/*
+ * Zoom показывает окно конференции, а разворачивается и встаёт поверх всех позже,
+ * когда подключился (или когда впустили из зала ожидания), часто без смены фокуса.
+ * Поэтому следим за окном, пока пользователь сам в конференцию не зашёл.
+ */
+static void watch_meeting_windows(ULONGLONG now)
+{
+    if (!g_inMeeting) return;
+    for (int i = 0; i < g_nMeet; i++) {
+        HWND h = g_meet[i];
+        if (!IsWindowVisible(h) || IsIconic(h)) continue;
+        if (!g_meetSeen || now < g_placeUntil) place_on_monitor(h);
+        if (g_meetSeen || !should_suppress(TRUE)) continue;
+        BOOL bad = IsZoomed(h) || (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST);
+        if (!bad) {
+            RECT r;
+            MONITORINFO mi = { .cbSize = sizeof mi };
+            GetWindowRect(h, &r);
+            bad = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi) &&
+                  r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top &&
+                  r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom;
+        }
+        if (bad) {
+            logf_(L"окно конференции развернулось или встало поверх -> убираю назад");
+            count_block();
+            push_back(h);
+        }
+    }
 }
 
 /* Убрать окно назад, не активируя; развёрнутое - свернуть до обычного размера. */
@@ -415,6 +467,9 @@ static void note_meeting_window(HWND h)
     for (int i = 0; i < g_nMeet; i++)
         if (g_meet[i] == h) return;
     if (g_nMeet < (int)ARRAYSIZE(g_meet)) g_meet[g_nMeet++] = h;
+    g_meetSeen = g_engaged;
+    g_placeUntil = GetTickCount64() + 5000;
+    place_on_monitor(h);
     if (!g_inMeeting) logf_(L"конференция началась");
     g_inMeeting = TRUE;
     g_endSince = 0;
@@ -450,15 +505,22 @@ static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LO
                 push_back(h);
             } else if (!g_paused) {
                 g_engaged = TRUE;
+                if (meeting) g_meetSeen = TRUE;
                 guard_release_all();
             }
         } else if (is_shell_window(h, cls)) {
             g_shellFg = TRUE;
-            if (class_in(cls, SWITCHER_CLASSES)) g_intentZoom = GetTickCount64() + 10000;
+            if (class_in(cls, SWITCHER_CLASSES)) {
+                g_intentZoom = GetTickCount64() + 10000;
+                g_switcherIntent = TRUE;
+            }
         } else {
             g_shellFg = FALSE;
             g_engaged = FALSE;
             g_intentLaunch = 0;
+            /* переключились не в Zoom - разрешение больше не действует */
+            if (g_switcherIntent || h != g_userWnd) g_intentZoom = 0;
+            g_switcherIntent = FALSE;
             if (IsWindowVisible(h)) g_userWnd = h;
             if (!g_paused) EnumWindows(arm_hidden, 0);
         }
@@ -525,6 +587,7 @@ static void on_tick(void)
             guard_release(i);
         } else i++;
     }
+    watch_meeting_windows(now);
     check_meeting();
     ensure_timer();
 }
@@ -548,11 +611,18 @@ static void on_raw_input(HRAWINPUT hri)
             if (find_guard(h) >= 0) return;   /* окно только что выскочило под курсор */
             g_intentZoom = now + INTENT_CLICK_MS;
             guard_release_all();
+            g_placeUntil = 0;
+            if (class_in(cls, MEETING_CLASSES)) g_meetSeen = TRUE;
             if (GetAncestor(GetForegroundWindow(), GA_ROOT) == h) g_engaged = TRUE;
         } else if (is_shell_window(h, cls)) {
             g_intentZoom = now + INTENT_CLICK_MS;
             g_intentLaunch = now + INTENT_LAUNCH_MS;
             guard_release_all();
+        } else {
+            /* клик в обычной программе (например, по ссылке на конференцию) */
+            g_intentZoom = g_intentLaunch = 0;
+            /* клик по панели задач мог снять защиту с заранее созданного окна конференции */
+            if (!g_paused && !g_engaged) EnumWindows(arm_hidden, 0);
         }
     } else if (ri.header.dwType == RIM_TYPEKEYBOARD) {
         if (ri.data.keyboard.Flags & RI_KEY_BREAK) return;

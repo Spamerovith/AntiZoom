@@ -4,13 +4,16 @@
  *   - из папки ...\Zoom\bin\Zoom.exe - "Zoom": создаёт окна с классами настоящего Zoom,
  *     разворачивается и отбирает фокус, выполняет команды от стенда;
  *   - как e2e.exe - стенд: окно "рабочей программы" + проверки.
- * Запуск: e2e.exe <полный путь к поддельному Zoom.exe>
+ * Запуск: e2e.exe <полный путь к поддельному Zoom.exe> [N]
+ * N - номер приоритетного монитора, выставленный в настройках AntiZoom (для проверки переноса окна).
  */
+#define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <stdio.h>
 #include <wchar.h>
 
-enum { C_HOME = WM_APP + 10, C_MEETING, C_SHOW, C_SHARE, C_UNSHARE, C_END };
+enum { C_HOME = WM_APP + 10, C_MEETING, C_SHOW, C_SHARE, C_UNSHARE, C_END,
+       C_NEW_BUSY, C_LATE };
 
 static HWND home, meet, share;
 
@@ -48,6 +51,20 @@ static LRESULT CALLBACK zoomproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case C_SHOW:
         ShowWindow(meet, SW_SHOWMAXIMIZED);
         steal(meet);
+        return 0;
+    case C_NEW_BUSY:
+        /* новая конференция: окно показано, фокус отобран, и поток занят подключением */
+        DestroyWindow(meet);
+        meet = mk(L"ConfMultiTabContentWndClass", WS_OVERLAPPEDWINDOW, 0);
+        Sleep(400);
+        ShowWindow(meet, SW_SHOW);
+        steal(meet);
+        Sleep(2500);
+        return 0;
+    case C_LATE:
+        /* подключился: разворачивается и встаёт поверх всех, фокуса не просит */
+        ShowWindow(meet, SW_SHOWMAXIMIZED);
+        SetWindowPos(meet, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     case C_SHARE:
         share = mk(L"ZPToolBarParentWnd", WS_POPUP, WS_EX_TOOLWINDOW);
@@ -119,6 +136,66 @@ static int pump(int ms, int *longest)
     }
 }
 
+static volatile LONG sampling, zoomMs;
+
+static DWORD WINAPI sampler(LPVOID unused)
+{
+    (void)unused;
+    LARGE_INTEGER f, last, now;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&last);
+    double acc = 0;
+    while (sampling) {
+        Sleep(2);
+        QueryPerformanceCounter(&now);
+        if (zoom_fg()) acc += (now.QuadPart - last.QuadPart) * 1000.0 / f.QuadPart;
+        last = now;
+    }
+    zoomMs = (LONG)acc;
+    return 0;
+}
+
+/* сколько мс из ближайших ms фокус был у Zoom */
+static int measure(HWND ctl, UINT cmd, int ms)
+{
+    sampling = 1;
+    HANDLE t = CreateThread(NULL, 0, sampler, NULL, 0, NULL);
+    PostMessageW(ctl, cmd, 0, 0);
+    pump(ms, NULL);
+    sampling = 0;
+    WaitForSingleObject(t, INFINITE);
+    CloseHandle(t);
+    return (int)zoomMs;
+}
+
+static HMONITOR mons[8];
+static int nMons;
+
+static BOOL CALLBACK add_mon(HMONITOR m, HDC dc, LPRECT r, LPARAM lp)
+{
+    (void)dc; (void)r; (void)lp;
+    if (nMons < 8) mons[nMons++] = m;
+    return TRUE;
+}
+
+/* тот же порядок, что в AntiZoom: основной, затем слева направо */
+static HMONITOR monitor_no(int n)
+{
+    nMons = 0;
+    EnumDisplayMonitors(NULL, NULL, add_mon, 0);
+    for (int i = 1; i < nMons; i++)
+        for (int j = i; j > 0; j--) {
+            MONITORINFO a = { .cbSize = sizeof a }, b = { .cbSize = sizeof b };
+            GetMonitorInfoW(mons[j - 1], &a);
+            GetMonitorInfoW(mons[j], &b);
+            int before = (b.dwFlags & MONITORINFOF_PRIMARY) ||
+                         (!(a.dwFlags & MONITORINFOF_PRIMARY) && b.rcMonitor.left < a.rcMonitor.left);
+            if (!before) break;
+            HMONITOR t = mons[j]; mons[j] = mons[j - 1]; mons[j - 1] = t;
+        }
+    return n >= 1 && n <= nMons ? mons[n - 1] : NULL;
+}
+
 static void check(int ok, const char *what)
 {
     printf("  [%s] %s\n", ok ? "OK" : "FAIL", what);
@@ -135,6 +212,7 @@ static int above(HWND a, HWND b)
 
 int main(void)
 {
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     int argc;
     WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     WCHAR self[MAX_PATH];
@@ -191,7 +269,9 @@ int main(void)
 
     puts("4. Ручное открытие: клик мышью по окну конференции");
     h = FindWindowW(L"ConfMultiTabContentWndClass", NULL);
-    SetWindowPos(h, NULL, 560, 120, 500, 400, SWP_NOACTIVATE | SWP_NOZORDER);
+    MONITORINFO cm = { .cbSize = sizeof cm };   /* двигаем в пределах монитора, где окно уже стоит */
+    GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &cm);
+    SetWindowPos(h, NULL, cm.rcWork.left + 560, cm.rcWork.top + 120, 500, 400, SWP_NOACTIVATE | SWP_NOZORDER);
     SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
     pump(500, NULL);
     POINT old, p = { 800, 330 };
@@ -201,7 +281,14 @@ int main(void)
     SetCursorPos(p.x, p.y);
     pump(200, NULL);
     DWORD upid = 0;
-    GetWindowThreadProcessId(GetAncestor(WindowFromPoint(p), GA_ROOT), &upid);
+    /* AntiZoom снимает "поверх всех" с окна, в которое ещё не заходили, поэтому поднимаем прямо перед кликом;
+       поднять чужое окно может только процесс с фокусом */
+    for (int i = 0; i < 6 && upid != zpid; i++) {
+        steal(work);
+        SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        pump(40, NULL);
+        GetWindowThreadProcessId(GetAncestor(WindowFromPoint(p), GA_ROOT), &upid);
+    }
     if (upid == zpid) {
         INPUT in[2] = { { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_LEFTDOWN },
                         { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_LEFTUP } };
@@ -224,7 +311,37 @@ int main(void)
     printf("     фокус был у Zoom %d мс (макс. подряд %d)\n", lost, longest);
     check(!zoom_fg(), "фокус не у Zoom");
 
-    puts("6. Организатор завершил конференцию");
+    puts("6. Начало конференции сразу после Alt+Tab в другую программу");
+    WNDCLASSW sc = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"TaskSwitcherWnd", .hInstance = wc.hInstance };
+    RegisterClassW(&sc);
+    HWND sw = CreateWindowW(L"TaskSwitcherWnd", L"", WS_POPUP | WS_VISIBLE, 0, 0, 40, 40, NULL, NULL, wc.hInstance, NULL);
+    steal(sw);
+    pump(700, NULL);
+    steal(work);
+    DestroyWindow(sw);
+    steal(work);
+    pump(1200, NULL);
+    int held = measure(ctl, C_NEW_BUSY, 4500);
+    printf("     фокус был у Zoom %d мс (поток Zoom занят 2500 мс)\n", held);
+    check(held < 300, "Zoom не удержал фокус на старте");
+    check(!zoom_fg(), "фокус не у Zoom");
+    h = FindWindowW(L"ConfMultiTabContentWndClass", NULL);
+    if (argc > 2) {
+        HMONITOR want = monitor_no(_wtoi(argv[2]));
+        check(want && h && MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == want, "окно конференции на приоритетном мониторе");
+    }
+
+    puts("7. Через 4 секунды Zoom разворачивается и встаёт поверх всех");
+    pump(4000, NULL);
+    PostMessageW(ctl, C_LATE, 0, 0);
+    pump(2000, NULL);
+    check(h && !IsZoomed(h), "окно конференции не осталось развёрнутым");
+    check(h && !(GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST), "окно конференции не осталось поверх всех");
+    check(!zoom_fg(), "фокус не у Zoom");
+    if (argc > 2)
+        check(h && MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == monitor_no(_wtoi(argv[2])), "окно всё ещё на приоритетном мониторе");
+
+    puts("8. Организатор завершил конференцию");
     PostMessageW(ctl, C_END, 0, 0);
     lost = pump(2500, &longest);
     printf("     фокус был у Zoom %d мс (макс. подряд %d)\n", lost, longest);

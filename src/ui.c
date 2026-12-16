@@ -18,6 +18,7 @@
 #define UI_RADIUS   16
 
 enum { H_NONE = -1, H_PROTECT, H_CLOSE, H_DELAY0, H_DELAY1, H_DELAY2, H_DELAY3,
+       H_MON0, H_MON1, H_MON2, H_MON3, H_MON4, H_MON5,
        H_AUTOSTART, H_UPDATES, H_INSTALL, H_CHECK, H_LOG, H_COUNT };
 enum { TIMER_ANIM = 2 };
 
@@ -56,7 +57,7 @@ static BOOL banner_visible(void)
 
 static int ui_height_dp(void)
 {
-    return 140 + (banner_visible() ? 76 : 0) + (UI_ROW * 2 + 92) + 16 + UI_ROW * 2 + 56;
+    return 140 + (banner_visible() ? 76 : 0) + (UI_ROW * 2 + 92) + 16 + 96 + 16 + UI_ROW * 2 + 56;
 }
 
 static void ui_refresh(void)
@@ -203,6 +204,32 @@ static void draw(GpGraphics *g, HDC dc)
         { H_UPDATES,   L"Проверять обновления при запуске" },
     };
     for (int i = 0; i < 4; i++) {
+        if (i == 2) {
+            struct mon_list ml = monitors_get();
+            int n = ml.n + 1, sel = g_cfg.monitor <= ml.n ? g_cfg.monitor : 0;
+            int x0 = L + px(16 + 3), sw = (R - L - px(38)) / n;
+            if (g) {
+                round_rect(g, C_TILE, (float)L, (float)y, (float)(R - L), (float)px(96), (float)px(UI_RADIUS));
+                round_rect(g, C_CANVAS, (float)L + px(16), (float)y + px(44), (float)(R - L - px(32)), (float)px(36), (float)px(18));
+            } else {
+                text(dc, g_fBody, C_TEXT, L"Монитор для конференции", (RECT){ L + px(16), y + px(8), R, y + px(40) }, DT_VCENTER);
+            }
+            for (int k = 0; k < n; k++) {
+                RECT seg = { x0 + k * sw, y + px(47), x0 + (k + 1) * sw, y + px(77) };
+                g_hit[H_MON0 + k] = seg;
+                if (g) {
+                    if (k == sel || g_hot == H_MON0 + k)
+                        round_rect(g, k == sel ? C_ACCENT : C_TILE, (float)seg.left, (float)seg.top, (float)sw, (float)px(30), (float)px(15));
+                    if (g_focus == H_MON0 + k) focus_ring(g, seg, 14);
+                } else {
+                    if (k == 0) wcscpy(buf, L"Авто");
+                    else if (k == 1 && n <= 4) wcscpy(buf, L"Основной");
+                    else swprintf(buf, 128, L"%d", k);
+                    text(dc, g_fSmall, C_TEXT, buf, seg, DT_CENTER | DT_VCENTER);
+                }
+            }
+            y += px(96 + 16);
+        }
         int first = i == 0 || i == 2;
         if (first && g) {
             int h = px(i == 0 ? UI_ROW * 2 + 92 : UI_ROW * 2);
@@ -331,6 +358,10 @@ static void activate_item(int id)
         g_cfg.delaySec = DELAYS[id - H_DELAY0];
         store_save_int(L"DelaySec", g_cfg.delaySec);
         break;
+    case H_MON0: case H_MON1: case H_MON2: case H_MON3: case H_MON4: case H_MON5:
+        g_cfg.monitor = id - H_MON0;
+        store_save_int(L"Monitor", g_cfg.monitor);
+        break;
     case H_INSTALL: update_install(); break;
     case H_CHECK:   update_check(FALSE); break;
     case H_LOG:     open_log(); break;
@@ -344,6 +375,7 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_PAINT: paint(h); return 0;
     case WM_ERASEBKGND: return 1;
+    case WM_DISPLAYCHANGE: InvalidateRect(h, NULL, FALSE); return 0;
     case WM_TIMER: {
         static const int sw[] = { H_PROTECT, H_CLOSE, H_AUTOSTART, H_UPDATES };
         BOOL moving = FALSE;
