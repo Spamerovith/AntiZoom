@@ -1,0 +1,782 @@
+/*
+ * AntiZoom - фоновая утилита: не даёт Zoom перехватывать фокус
+ * и полностью закрывает его после окончания конференции.
+ *
+ * Принцип:
+ *  - WinEvent-хуки (out-of-context, без внедрения в Zoom) сообщают о новых окнах
+ *    и смене активного окна.
+ *  - Если окно Zoom появляется/активируется, пока пользователь работает в другой
+ *    программе и сам Zoom не вызывал, окно уводится на задний план, фокус
+ *    возвращается. Новые окна на время обработки делаются прозрачными.
+ *  - Raw Input (пассивный) отличает ручное открытие Zoom от автоматического.
+ *  - Когда окна конференции исчезли и не вернулись за время из настроек,
+ *    процессы Zoom завершаются.
+ */
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#include <dwmapi.h>
+#include <shlobj.h>
+#include <winhttp.h>
+#include <bcrypt.h>
+#include <gdiplus.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <wchar.h>
+
+#define SETTLE_MS          300   /* сколько держать новое окно прозрачным */
+#define GUARD_MAX_MS      5000   /* страховка: снять защиту с непоказанного окна */
+#define INTENT_CLICK_MS   1500   /* окно доверия после клика по Zoom / панели задач */
+#define INTENT_LAUNCH_MS 15000   /* окно доверия после запуска из Пуска/рабочего стола */
+
+#define WM_TRAY    (WM_APP + 1)
+#define WM_SHOW_UI (WM_APP + 3)
+enum { TIMER_TICK = 1 };
+enum { CMD_OPEN = 100, CMD_PAUSE, CMD_EXIT };
+
+typedef struct {
+    HWND  hwnd;
+    BOOL  sticky;       /* заранее созданное скрытое окно конференции: ждёт показа без срока */
+    ULONGLONG created, shown;
+} Guard;
+
+static HWND  g_main, g_userWnd;
+static Guard g_guards[64];
+static int   g_nGuards;
+static HWND  g_meet[32];
+static int   g_nMeet;
+static DWORD  g_workerId;
+static HANDLE g_worker;
+static BOOL  g_inMeeting, g_paused, g_engaged, g_shellFg, g_timerOn;
+static ULONGLONG g_watchUntil;
+static int       g_stuck;
+static ULONGLONG g_endSince, g_intentZoom, g_intentLaunch;
+static WCHAR g_zoomDir[MAX_PATH];
+static UINT  g_taskbarMsg;
+static NOTIFYICONDATAW g_nid;
+
+#include "store.c"
+
+static void logf_(const WCHAR *fmt, ...)
+{
+    WCHAR line[640];
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    int n = swprintf(line, 64, L"%02d.%02d %02d:%02d:%02d.%03d  ",
+                     t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    va_list a;
+    va_start(a, fmt);
+    int m = _vsnwprintf(line + n, 630 - n, fmt, a);
+    va_end(a);
+    n = m < 0 ? 630 : n + m;
+    line[n++] = L'\r'; line[n++] = L'\n';
+
+    char utf8[2000];
+    int len = WideCharToMultiByte(CP_UTF8, 0, line, n, utf8, sizeof utf8, NULL, NULL);
+    HANDLE f = CreateFileW(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz;
+    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 512 * 1024) {
+        CloseHandle(f);
+        WCHAR old[MAX_PATH + 8];
+        swprintf(old, MAX_PATH + 8, L"%ls.old", g_logPath);
+        MoveFileExW(g_logPath, old, MOVEFILE_REPLACE_EXISTING);
+        f = CreateFileW(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) return;
+    }
+    DWORD wr;
+    WriteFile(f, utf8, len, &wr, NULL);
+    CloseHandle(f);
+}
+
+#include "update.c"
+#include "ui.c"
+
+static BOOL pid_path(DWORD pid, WCHAR *out)
+{
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return FALSE;
+    DWORD n = MAX_PATH;
+    BOOL ok = QueryFullProcessImageNameW(p, 0, out, &n);
+    CloseHandle(p);
+    return ok;
+}
+
+static BOOL path_is_zoom(const WCHAR *path)
+{
+    WCHAR low[MAX_PATH];
+    wcscpy(low, path);
+    CharLowerW(low);
+    return wcsstr(low, L"\\zoom\\bin") != NULL;
+}
+
+static BOOL is_zoom_window(HWND h)
+{
+    DWORD pid = 0;
+    WCHAR path[MAX_PATH];
+    if (!GetWindowThreadProcessId(h, &pid) || !pid_path(pid, path) || !path_is_zoom(path))
+        return FALSE;
+    WCHAR *s = wcsrchr(path, L'\\');
+    if (s && !_wcsicmp(s + 1, L"Zoom.exe")) {
+        *s = 0;
+        wcscpy(g_zoomDir, path);
+    }
+    return TRUE;
+}
+
+static BOOL class_in(const WCHAR *cls, const WCHAR *const *list)
+{
+    for (; *list; list++)
+        if (!_wcsicmp(cls, *list)) return TRUE;
+    return FALSE;
+}
+
+/* Основные окна конференции: их появление означает, что конференция идёт. */
+static const WCHAR *const MEETING_CLASSES[] = {
+    L"ConfMultiTabContentWndClass", L"ZPContentViewWndClass",
+    L"zWaitingRoomWndClass", L"ZPMeetingOnHoldWndClass", NULL };
+/* Вспомогательные: пока видно хоть одно, конференция не считается оконченной. */
+static const WCHAR *const MEETING_AUX_CLASSES[] = {
+    L"ZPFloatVideoWndClass", L"ConfMultiTabFloatWndClass", L"ZPToolBarParentWnd", L"ZPToolBarParentWndClass", L"VideoFrameWndClass",
+    L"ZPFloatToolbarClass", L"VideoFrameWnd", L"zWaitingMeetingIDWndClass",
+    L"zBOLeaveWndClass", L"zLeaveWndClass", L"ZPSFloatbarWndClass", NULL };
+static const WCHAR *const HOME_CLASSES[] = {
+    L"ZPPTMainFrmWndClassEx", L"ZPPTEnhanceLoginMainWindowClassEx", NULL };
+static const WCHAR *const TASKBAR_CLASSES[] = {
+    L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"NotifyIconOverflowWindow",
+    L"TopLevelWindowForOverflowXamlIsland", L"TaskListThumbnailWnd", L"Progman", L"WorkerW", NULL };
+static const WCHAR *const SWITCHER_CLASSES[] = {
+    L"MultitaskingViewFrame", L"XamlExplorerHostIslandWindow", L"TaskSwitcherWnd",
+    L"ForegroundStaging", NULL };
+
+static BOOL is_shell_window(HWND h, const WCHAR *cls)
+{
+    if (class_in(cls, TASKBAR_CLASSES) || class_in(cls, SWITCHER_CLASSES)) return TRUE;
+    DWORD pid = 0;
+    WCHAR path[MAX_PATH];
+    GetWindowThreadProcessId(h, &pid);
+    if (!pid_path(pid, path)) return FALSE;
+    WCHAR *s = wcsrchr(path, L'\\');
+    s = s ? s + 1 : path;
+    return !_wcsicmp(s, L"StartMenuExperienceHost.exe") || !_wcsicmp(s, L"SearchHost.exe") ||
+           !_wcsicmp(s, L"ShellExperienceHost.exe") || !_wcsicmp(s, L"ShellHost.exe");
+}
+
+static void ensure_timer(void);
+
+static void ensure_timer(void)
+{
+    int active = 0;
+    for (int i = 0; i < g_nGuards; i++)
+        if (!g_guards[i].sticky || g_guards[i].shown) active++;
+    if (GetTickCount64() < g_watchUntil) active++;
+    BOOL need = active > 0 || g_inMeeting;
+    if (!need) {
+        if (g_timerOn) { KillTimer(g_main, TIMER_TICK); g_timerOn = FALSE; }
+        return;
+    }
+    SetTimer(g_main, TIMER_TICK, active ? 15 : 1000, NULL);
+    g_timerOn = TRUE;
+}
+
+static BOOL should_suppress(BOOL meetingWindow)
+{
+    if (g_paused || g_engaged) return FALSE;
+    ULONGLONG now = GetTickCount64();
+    if (now < g_intentZoom) return FALSE;
+    if (!meetingWindow && now < g_intentLaunch) return FALSE;
+    return TRUE;
+}
+
+static void ensure_timer(void);
+
+static void give_focus_back(void)
+{
+    HWND t = g_userWnd;
+    if (!t || !IsWindow(t) || !IsWindowVisible(t) || IsIconic(t)) t = FindWindowW(L"Progman", NULL);
+    if (!t) return;
+    HWND fg = GetForegroundWindow();
+    if (fg == t) return;
+    g_watchUntil = GetTickCount64() + 2000;
+    DWORD me = GetCurrentThreadId(), ft = 0;
+    /* если быстрый способ не сработал несколько раз подряд - присоединяемся к потоку Zoom */
+    if (g_stuck >= 3 && fg && !IsHungAppWindow(fg)) ft = GetWindowThreadProcessId(fg, NULL);
+    BOOL att = ft && ft != me && AttachThreadInput(me, ft, TRUE);
+    /* Без AttachThreadInput: иначе пришлось бы ждать, пока занятый поток Zoom ответит.
+       Пустое событие мыши делает нас последним источником ввода -> переключение разрешено. */
+    INPUT in = { .type = INPUT_MOUSE };
+    SendInput(1, &in, sizeof in);
+    SetForegroundWindow(t);
+    if (att) AttachThreadInput(me, ft, FALSE);
+    ensure_timer();
+}
+
+/* Убрать окно назад, не активируя; развёрнутое - свернуть до обычного размера. */
+static void push_back(HWND h)
+{
+    const UINT f = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS | SWP_NOOWNERZORDER;
+    if (IsZoomed(h)) {
+        ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+    } else if (!IsIconic(h) && !GetWindow(h, GW_OWNER)) {
+        RECT r;
+        MONITORINFO mi = { .cbSize = sizeof mi };
+        GetWindowRect(h, &r);
+        if (GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi) &&
+            r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top &&
+            r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom) {
+            int w = mi.rcWork.right - mi.rcWork.left, hh = mi.rcWork.bottom - mi.rcWork.top;
+            SetWindowPos(h, NULL, mi.rcWork.left + w / 8, mi.rcWork.top + hh / 8, w * 3 / 4, hh * 3 / 4,
+                         SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS);
+        }
+    }
+    if (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST)
+        SetWindowPos(h, HWND_NOTOPMOST, 0, 0, 0, 0, f);
+    SetWindowPos(h, HWND_BOTTOM, 0, 0, 0, 0, f);
+}
+
+/*
+ * Смена стилей чужого окна блокируется, пока поток-владелец не ответит, а поток Zoom
+ * при запуске бывает занят сотни миллисекунд. Поэтому стили меняет отдельный поток,
+ * а основной всегда свободен, чтобы мгновенно вернуть фокус.
+ */
+enum { W_APPLY = WM_APP + 20, W_RELEASE };
+
+static DWORD WINAPI style_worker(LPVOID ready)
+{
+    struct { HWND h; LONG_PTR added; } map[128];
+    int n = 0;
+    MSG m;
+    PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
+    SetEvent((HANDLE)ready);
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        HWND h = (HWND)m.wParam;
+        int i = 0;
+        while (i < n && map[i].h != h) i++;
+        if (m.message == W_APPLY) {
+            if (i < n || n == 128 || !IsWindow(h)) continue;
+            LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE), add = 0;
+            if (!(ex & WS_EX_NOACTIVATE)) add |= WS_EX_NOACTIVATE;
+            /* чужие layered-окна не трогаем: у них своя альфа */
+            if (!(ex & WS_EX_LAYERED)) add |= WS_EX_LAYERED;
+            if (!add) continue;
+            SetWindowLongPtrW(h, GWL_EXSTYLE, ex | add);
+            if (add & WS_EX_LAYERED) SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+            map[n].h = h;
+            map[n++].added = add;
+        } else if (m.message == W_RELEASE) {
+            if (i == n) continue;
+            LONG_PTR add = map[i].added;
+            map[i] = map[--n];
+            if (!IsWindow(h)) continue;
+            if (add & WS_EX_LAYERED) SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
+            SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & ~add);
+            if (add & WS_EX_LAYERED)
+                RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+    }
+    return 0;
+}
+
+static int find_guard(HWND h)
+{
+    for (int i = 0; i < g_nGuards; i++)
+        if (g_guards[i].hwnd == h) return i;
+    return -1;
+}
+
+static void guard_add(HWND h, BOOL sticky)
+{
+    if (find_guard(h) >= 0 || g_nGuards == ARRAYSIZE(g_guards)) return;
+    g_guards[g_nGuards++] = (Guard){ h, sticky, GetTickCount64(), 0 };
+    PostThreadMessageW(g_workerId, W_APPLY, (WPARAM)h, 0);
+    ensure_timer();
+}
+
+static void guard_release(int i)
+{
+    HWND h = g_guards[i].hwnd;
+    g_guards[i] = g_guards[--g_nGuards];
+    PostThreadMessageW(g_workerId, W_RELEASE, (WPARAM)h, 0);
+}
+
+static void guard_release_all(void)
+{
+    while (g_nGuards) guard_release(0);
+    ensure_timer();
+}
+
+/* Zoom заранее создаёт окно конференции скрытым - делаем его прозрачным ещё до показа. */
+static BOOL CALLBACK arm_hidden(HWND h, LPARAM lp)
+{
+    (void)lp;
+    WCHAR cls[128];
+    if (!IsWindowVisible(h) && GetClassNameW(h, cls, 128) && class_in(cls, MEETING_CLASSES) && is_zoom_window(h))
+        guard_add(h, TRUE);
+    return TRUE;
+}
+
+static void kill_zoom(void)
+{
+    if (!g_zoomDir[0]) return;
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (s == INVALID_HANDLE_VALUE) return;
+    DWORD pids[128];
+    int n = 0;
+    size_t dl = wcslen(g_zoomDir);
+    PROCESSENTRY32W e = { .dwSize = sizeof e };
+    for (BOOL ok = Process32FirstW(s, &e); ok; ok = Process32NextW(s, &e)) {
+        WCHAR path[MAX_PATH];
+        if (!pid_path(e.th32ProcessID, path)) continue;
+        if (_wcsnicmp(path, g_zoomDir, dl) || path[dl] != L'\\') continue;
+        if (!_wcsicmp(e.szExeFile, L"zTscoder.exe")) {   /* идёт сохранение локальной записи */
+            CloseHandle(s);
+            return;
+        }
+        if (!_wcsicmp(e.szExeFile, L"Installer.exe") || !_wcsicmp(e.szExeFile, L"zUpdater.exe") ||
+            !_wcsicmp(e.szExeFile, L"CptService.exe")) continue;
+        if (n < 128) pids[n++] = e.th32ProcessID;
+    }
+    CloseHandle(s);
+    for (int i = 0; i < n; i++) {
+        HANDLE p = OpenProcess(PROCESS_TERMINATE, FALSE, pids[i]);
+        if (p) { TerminateProcess(p, 0); CloseHandle(p); }
+    }
+    logf_(L"конференция окончена -> Zoom закрыт (процессов: %d)", n);
+    if (n) { store_save_int(L"Closed", ++g_cfg.closed); ui_refresh(); }
+    g_inMeeting = FALSE;
+    g_endSince = 0;
+    g_nMeet = 0;
+    g_engaged = FALSE;
+    give_focus_back();
+    ensure_timer();
+}
+
+static BOOL CALLBACK find_aux(HWND h, LPARAM lp)
+{
+    WCHAR cls[128];
+    if (IsWindowVisible(h) && GetClassNameW(h, cls, 128) &&
+        (class_in(cls, MEETING_AUX_CLASSES) || class_in(cls, MEETING_CLASSES)) && is_zoom_window(h)) {
+        *(BOOL *)lp = TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static BOOL CALLBACK hide_home(HWND h, LPARAM lp)
+{
+    (void)lp;
+    WCHAR cls[128];
+    if (IsWindowVisible(h) && GetClassNameW(h, cls, 128) && class_in(cls, HOME_CLASSES) && is_zoom_window(h))
+        ShowWindowAsync(h, SW_HIDE);
+    return TRUE;
+}
+
+static void check_meeting(void)
+{
+    if (!g_inMeeting) return;
+    BOOL alive = FALSE;
+    for (int i = 0; i < g_nMeet; ) {
+        if (!IsWindow(g_meet[i])) { g_meet[i] = g_meet[--g_nMeet]; continue; }
+        if (IsWindowVisible(g_meet[i])) alive = TRUE;
+        i++;
+    }
+    if (!alive) EnumWindows(find_aux, (LPARAM)&alive);
+    if (alive) {
+        if (g_endSince) logf_(L"окна конференции вернулись, закрытие отменено");
+        g_endSince = 0;
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (!g_endSince) {
+        g_endSince = now;
+        logf_(L"окна конференции исчезли");
+        if (!g_paused && g_cfg.closeAfter) EnumWindows(hide_home, 0);
+    } else if (now - g_endSince >= (ULONGLONG)g_cfg.delaySec * 1000 && !g_paused) {
+        if (g_cfg.closeAfter) kill_zoom();
+        else {
+            g_inMeeting = FALSE;
+            g_endSince = 0;
+            g_nMeet = 0;
+        }
+    }
+}
+
+static void note_meeting_window(HWND h)
+{
+    for (int i = 0; i < g_nMeet; i++)
+        if (g_meet[i] == h) return;
+    if (g_nMeet < (int)ARRAYSIZE(g_meet)) g_meet[g_nMeet++] = h;
+    if (!g_inMeeting) logf_(L"конференция началась");
+    g_inMeeting = TRUE;
+    g_endSince = 0;
+    ensure_timer();
+}
+
+static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LONG child,
+                              DWORD tid, DWORD time)
+{
+    (void)hook; (void)tid; (void)time;
+    if (!h || obj != OBJID_WINDOW || child != CHILDID_SELF) return;
+
+    if (ev == EVENT_OBJECT_DESTROY || ev == EVENT_OBJECT_HIDE) {
+        for (int i = 0; i < g_nMeet; i++)
+            if (g_meet[i] == h) { check_meeting(); break; }
+        return;
+    }
+
+    if (GetAncestor(h, GA_ROOT) != h || (GetWindowLongPtrW(h, GWL_STYLE) & WS_CHILD)) return;
+    WCHAR cls[128] = L"";
+    GetClassNameW(h, cls, 128);
+
+    if (ev == EVENT_SYSTEM_FOREGROUND) {
+        if (is_zoom_window(h)) {
+            BOOL meeting = class_in(cls, MEETING_CLASSES);
+            if (should_suppress(meeting)) {
+                logf_(L"Zoom пытался забрать фокус [%ls] -> возвращаю", cls);
+                count_block();
+                guard_add(h, FALSE);
+                int i = find_guard(h);
+                if (i >= 0 && !g_guards[i].shown) g_guards[i].shown = GetTickCount64();
+                give_focus_back();
+                push_back(h);
+            } else if (!g_paused) {
+                g_engaged = TRUE;
+                guard_release_all();
+            }
+        } else if (is_shell_window(h, cls)) {
+            g_shellFg = TRUE;
+            if (class_in(cls, SWITCHER_CLASSES)) g_intentZoom = GetTickCount64() + 10000;
+        } else {
+            g_shellFg = FALSE;
+            g_engaged = FALSE;
+            g_intentLaunch = 0;
+            if (IsWindowVisible(h)) g_userWnd = h;
+            if (!g_paused) EnumWindows(arm_hidden, 0);
+        }
+        return;
+    }
+
+    if (ev != EVENT_OBJECT_CREATE && ev != EVENT_OBJECT_SHOW) return;
+    if (!is_zoom_window(h)) return;
+    BOOL meeting = class_in(cls, MEETING_CLASSES);
+    LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
+    BOOL framed = meeting || class_in(cls, HOME_CLASSES) || (style & WS_CAPTION) == WS_CAPTION ||
+                  (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_APPWINDOW);
+
+    if (ev == EVENT_OBJECT_CREATE) {
+        if (meeting && !g_paused && !g_engaged) guard_add(h, TRUE);
+        else if (class_in(cls, HOME_CLASSES) && should_suppress(FALSE)) guard_add(h, FALSE);
+        return;
+    }
+
+    if (!IsWindowVisible(h)) return;
+    logf_(L"окно Zoom показано [%ls]", cls);
+    if (meeting) note_meeting_window(h);
+    if (g_endSince && !g_paused && g_cfg.closeAfter && class_in(cls, HOME_CLASSES)) {
+        ShowWindowAsync(h, SW_HIDE);
+        return;
+    }
+    if (!should_suppress(meeting)) return;
+
+    RECT r;
+    GetWindowRect(h, &r);
+    if (r.right - r.left < 8 || r.bottom - r.top < 8) return;
+    guard_add(h, FALSE);
+    int i = find_guard(h);
+    if (i >= 0) g_guards[i].shown = GetTickCount64();
+    push_back(h);
+    if (GetForegroundWindow() == h) give_focus_back();
+    if (framed && !GetWindow(h, GW_OWNER)) {
+        count_block();
+        FLASHWINFO fw = { sizeof fw, h, FLASHW_TRAY, 3, 0 };
+        FlashWindowEx(&fw);
+    }
+}
+
+static void on_tick(void)
+{
+    ULONGLONG now = GetTickCount64();
+    /* Zoom может стать активным раньше, чем придёт событие (его поток занят) - проверяем сами */
+    HWND fg = GetForegroundWindow();
+    if ((g_nGuards || now < g_watchUntil) && fg && should_suppress(FALSE) && is_zoom_window(fg)) {
+        g_stuck++;
+        count_block();
+        give_focus_back();
+        push_back(fg);
+    } else g_stuck = 0;
+    for (int i = 0; i < g_nGuards; ) {
+        Guard *g = &g_guards[i];
+        if (g->sticky && !g->shown && IsWindowVisible(g->hwnd)) g->shown = now;
+        if (!IsWindow(g->hwnd) || (g->shown && now - g->shown >= SETTLE_MS) ||
+            (!g->shown && !g->sticky && now - g->created >= GUARD_MAX_MS)) {
+            if (IsWindow(g->hwnd) && g->shown && should_suppress(FALSE)) {
+                push_back(g->hwnd);
+                if (GetForegroundWindow() == g->hwnd) give_focus_back();
+            }
+            guard_release(i);
+        } else i++;
+    }
+    check_meeting();
+    ensure_timer();
+}
+
+static void on_raw_input(HRAWINPUT hri)
+{
+    RAWINPUT ri;
+    UINT sz = sizeof ri;
+    if (GetRawInputData(hri, RID_INPUT, &ri, &sz, sizeof(RAWINPUTHEADER)) == (UINT)-1) return;
+    ULONGLONG now = GetTickCount64();
+    if (ri.header.dwType == RIM_TYPEMOUSE) {
+        if (!(ri.data.mouse.usButtonFlags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN |
+                                             RI_MOUSE_MIDDLE_BUTTON_DOWN))) return;
+        POINT p;
+        GetCursorPos(&p);
+        HWND h = GetAncestor(WindowFromPoint(p), GA_ROOT);
+        if (!h) return;
+        WCHAR cls[128] = L"";
+        GetClassNameW(h, cls, 128);
+        if (is_zoom_window(h)) {
+            if (find_guard(h) >= 0) return;   /* окно только что выскочило под курсор */
+            g_intentZoom = now + INTENT_CLICK_MS;
+            guard_release_all();
+            if (GetAncestor(GetForegroundWindow(), GA_ROOT) == h) g_engaged = TRUE;
+        } else if (is_shell_window(h, cls)) {
+            g_intentZoom = now + INTENT_CLICK_MS;
+            g_intentLaunch = now + INTENT_LAUNCH_MS;
+            guard_release_all();
+        }
+    } else if (ri.header.dwType == RIM_TYPEKEYBOARD) {
+        if (ri.data.keyboard.Flags & RI_KEY_BREAK) return;
+        USHORT vk = ri.data.keyboard.VKey;
+        if (vk == VK_LWIN || vk == VK_RWIN || (vk == VK_RETURN && g_shellFg)) {
+            g_intentZoom = now + INTENT_CLICK_MS;
+            g_intentLaunch = now + INTENT_LAUNCH_MS;
+        } else if ((vk == VK_TAB || vk == VK_ESCAPE) && (GetAsyncKeyState(VK_MENU) & 0x8000)) {
+            g_intentZoom = now + INTENT_CLICK_MS;
+        }
+    }
+}
+
+/* ---------- автозапуск и значок в трее ---------- */
+
+static const WCHAR RUN_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+static BOOL autostart_get(void)
+{
+    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"AntiZoom", RRF_RT_REG_SZ, NULL, NULL, NULL) == ERROR_SUCCESS;
+}
+
+static void autostart_set(BOOL on)
+{
+    if (on) {
+        WCHAR exe[MAX_PATH], val[MAX_PATH + 16];
+        GetModuleFileNameW(NULL, exe, MAX_PATH);
+        swprintf(val, MAX_PATH + 16, L"\"%ls\" --tray", exe);
+        RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"AntiZoom", REG_SZ, val, (DWORD)(wcslen(val) + 1) * 2);
+    } else {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"AntiZoom");
+    }
+}
+
+static void open_log(void)
+{
+    ShellExecuteW(NULL, L"open", L"notepad.exe", g_logPath, NULL, SW_SHOWNORMAL);
+}
+
+static void tray_add(void)
+{
+    g_nid = (NOTIFYICONDATAW){ .cbSize = sizeof g_nid, .hWnd = g_main, .uID = 1,
+        .uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP, .uCallbackMessage = WM_TRAY,
+        .hIcon = LoadIconW(NULL, (LPCWSTR)IDI_SHIELD) };
+    wcscpy(g_nid.szTip, g_paused ? L"AntiZoom (защита выключена)" : L"AntiZoom");
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+}
+
+static void set_protection(BOOL on)
+{
+    g_paused = !on;
+    store_save_int(L"Protect", on);
+    if (g_paused) guard_release_all();
+    g_endSince = 0;
+    wcscpy(g_nid.szTip, g_paused ? L"AntiZoom (защита выключена)" : L"AntiZoom");
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    if (g_ui) SetTimer(g_ui, TIMER_ANIM, 15, NULL);
+    ui_refresh();
+}
+
+static void tray_menu(void)
+{
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, CMD_OPEN, L"Открыть AntiZoom");
+    AppendMenuW(m, MF_STRING | (g_paused ? 0 : MF_CHECKED), CMD_PAUSE, L"Защита от Zoom");
+    AppendMenuW(m, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(m, MF_STRING, CMD_EXIT, L"Выход");
+    SetMenuDefaultItem(m, CMD_OPEN, FALSE);
+    POINT p;
+    GetCursorPos(&p);
+    SetForegroundWindow(g_main);
+    int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_main, NULL);
+    DestroyMenu(m);
+    switch (c) {
+    case CMD_OPEN:  ui_show(TRUE); break;
+    case CMD_PAUSE: set_protection(g_paused); break;
+    case CMD_EXIT:  DestroyWindow(g_main); break;
+    }
+}
+
+static void on_update_state(int state, BOOL atStartup)
+{
+    g_upd = state;
+    if (state == UPD_AVAILABLE) {
+        logf_(L"доступна версия %ls", g_newVersion);
+        QUERY_USER_NOTIFICATION_STATE q;
+        /* поверх игры, презентации или полноэкранного видео не лезем */
+        if (!atStartup || (SHQueryUserNotificationState(&q) == S_OK && q == QUNS_ACCEPTS_NOTIFICATIONS))
+            ui_show(FALSE);
+    } else if (state == UPD_READY) {
+        if (update_relaunch()) { DestroyWindow(g_main); return; }
+        g_upd = UPD_INSTALL_FAILED;
+    }
+    ui_refresh();
+}
+
+static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_INPUT:
+        on_raw_input((HRAWINPUT)lp);
+        break;
+    case WM_TIMER:
+        on_tick();
+        return 0;
+    case WM_TRAY:
+        if (LOWORD(lp) == WM_LBUTTONUP) ui_show(TRUE);
+        else if (LOWORD(lp) == WM_RBUTTONUP) tray_menu();
+        return 0;
+    case WM_UPDATE:
+        on_update_state((int)wp, (BOOL)lp);
+        return 0;
+    case WM_SHOW_UI:
+        ui_show(TRUE);
+        return 0;
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        guard_release_all();
+        PostThreadMessageW(g_workerId, WM_QUIT, 0, 0);
+        WaitForSingleObject(g_worker, 2000);
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        PostQuitMessage(0);
+        return 0;
+    default:
+        if (msg == g_taskbarMsg && g_taskbarMsg) { tray_add(); return 0; }
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static BOOL CALLBACK initial_scan(HWND h, LPARAM lp)
+{
+    (void)lp;
+    WCHAR cls[128];
+    if (IsWindowVisible(h) && GetClassNameW(h, cls, 128) && class_in(cls, MEETING_CLASSES) && is_zoom_window(h))
+        note_meeting_window(h);
+    return TRUE;
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
+{
+    (void)prev; (void)show;
+    if (wcsstr(cmd, L"--install"))   { autostart_set(TRUE);  return 0; }
+    if (wcsstr(cmd, L"--uninstall")) {
+        autostart_set(FALSE);
+        HWND w = FindWindowW(L"AntiZoomWnd", NULL);
+        if (w) PostMessageW(w, WM_CLOSE, 0, 0);
+        return 0;
+    }
+    if (wcsstr(cmd, L"--quit")) {
+        HWND w = FindWindowW(L"AntiZoomWnd", NULL);
+        if (w) PostMessageW(w, WM_CLOSE, 0, 0);
+        return 0;
+    }
+    BOOL updated = wcsstr(cmd, L"--updated") != NULL;
+    HANDLE mutex = CreateMutexW(NULL, FALSE, L"Local\\AntiZoom.SingleInstance");
+    /* после обновления ждём, пока выйдет прежняя версия */
+    DWORD got = WaitForSingleObject(mutex, updated ? 15000 : 0);
+    if (got != WAIT_OBJECT_0 && got != WAIT_ABANDONED) {
+        HWND w = FindWindowW(L"AntiZoomWnd", NULL);
+        if (w && !wcsstr(cmd, L"--tray")) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w, &pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(w, WM_SHOW_UI, 0, 0);
+        }
+        return 0;
+    }
+
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    store_init();
+    g_paused = !store_get_int(L"Protect", 1);
+    {
+        WCHAR old[MAX_PATH + 8];
+        GetModuleFileNameW(NULL, old, MAX_PATH);
+        wcscat(old, L".old");
+        DeleteFileW(old);
+    }
+
+    WNDCLASSW wc = { .lpfnWndProc = wndproc, .hInstance = inst, .lpszClassName = L"AntiZoomWnd" };
+    RegisterClassW(&wc);
+    g_main = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"AntiZoom", WS_POPUP,
+                             0, 0, 0, 0, NULL, NULL, inst, NULL);
+    if (!g_main) return 1;
+    g_taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
+
+    HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    g_worker = CreateThread(NULL, 0, style_worker, ready, 0, &g_workerId);
+    if (!g_worker) return 3;
+    WaitForSingleObject(ready, INFINITE);
+    CloseHandle(ready);
+
+    RAWINPUTDEVICE rid[2] = {
+        { 1, 2, RIDEV_INPUTSINK, g_main },   /* мышь */
+        { 1, 6, RIDEV_INPUTSINK, g_main },   /* клавиатура */
+    };
+    RegisterRawInputDevices(rid, 2, sizeof rid[0]);
+
+    HWND fg = GetForegroundWindow();
+    if (fg) {
+        if (is_zoom_window(fg)) g_engaged = TRUE; else g_userWnd = fg;
+    }
+    EnumWindows(initial_scan, 0);
+    if (!g_engaged) EnumWindows(arm_hidden, 0);
+
+    const DWORD f = WINEVENT_OUTOFCONTEXT;
+    HWINEVENTHOOK h1 = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, NULL, on_event, 0, 0, f);
+    HWINEVENTHOOK h2 = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, NULL, on_event, 0, 0, f);
+    if (!h1 || !h2) return 2;
+
+    tray_add();
+    logf_(L"AntiZoom " WIDEN(APP_VERSION) L" запущен");
+    if (!wcsstr(cmd, L"--tray")) ui_show(TRUE);
+    if (g_cfg.checkUpdates) update_check(TRUE);
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+
+    MSG m;
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    UnhookWinEvent(h1);
+    UnhookWinEvent(h2);
+    logf_(L"AntiZoom остановлен");
+    return 0;
+}
