@@ -835,6 +835,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     HWINEVENTHOOK h2 = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, NULL, on_event, 0, 0, f);
     if (!h1 || !h2) return 2;
 
+    if (updated && autostart_get()) autostart_set(TRUE);
+
     tray_add();
     logf_(L"AntiZoom " WIDEN(APP_VERSION) L" запущен");
     if (!wcsstr(cmd, L"--tray")) ui_show(TRUE);

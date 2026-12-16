@@ -191,7 +191,12 @@ static void draw(GpGraphics *g, HDC dc)
                 if (g_focus == H_INSTALL) focus_ring(g, btn, 17);
             }
         } else {
-            text(dc, g_fBody, C_TEXT, title, (RECT){ L + px(16), y, btn.left, y + px(60) }, DT_VCENTER);
+            if (g_upd == UPD_INSTALL_FAILED && *g_updError) {
+                text(dc, g_fBody, C_TEXT, title, (RECT){ L + px(16), y + px(10), btn.left, y + px(30) }, DT_VCENTER);
+                text(dc, g_fSmall, C_MUTED, g_updError, (RECT){ L + px(16), y + px(30), btn.left - px(4), y + px(50) }, DT_VCENTER | DT_END_ELLIPSIS);
+            } else {
+                text(dc, g_fBody, C_TEXT, title, (RECT){ L + px(16), y, btn.left, y + px(60) }, DT_VCENTER);
+            }
             if (action) text(dc, g_fBody, C_TEXT, action, btn, DT_CENTER | DT_VCENTER);
         }
         y += px(76);

@@ -3,7 +3,7 @@
  * скачанный exe принимается только если его SHA-256 совпал с тем, что отдаёт GitHub.
  */
 #ifndef APP_VERSION
-#define APP_VERSION "1.2.0"
+#define APP_VERSION "1.2.1"
 #endif
 #define REPO_PATH  "Spamerovith/AntiZoom"
 #define WIDEN2(x)  L##x
@@ -17,6 +17,8 @@ enum { UPD_IDLE, UPD_CHECKING, UPD_NONE, UPD_AVAILABLE, UPD_DOWNLOADING,
 static volatile LONG g_upd = UPD_IDLE;
 static WCHAR g_newVersion[32];
 static char  g_newTag[32], g_newSha[65];
+static WCHAR g_installedPath[MAX_PATH];
+static const WCHAR *g_updError = L"";   /* причина для окна, подробности - в журнале */
 
 /* GET по https. Возвращает буфер (освободить free) или NULL. */
 static char *http_get(const WCHAR *host, const WCHAR *path, DWORD maxLen, DWORD *outLen)
@@ -47,6 +49,8 @@ static char *http_get(const WCHAR *host, const WCHAR *path, DWORD maxLen, DWORD 
                 if (!got) break;
                 len += got;
             }
+        } else {
+            logf_(L"сеть: %ls, код ответа %lu, ошибка %lu", host, status, status ? 0 : GetLastError());
         }
     }
     if (r) WinHttpCloseHandle(r);
@@ -96,6 +100,7 @@ static int check_once(void)
         if (cmp <= 0) {
             result = UPD_NONE;
         } else {
+            logf_(L"найден релиз %hs", tag);
             const char *asset = strstr(json, "\"AntiZoom.exe\"");
             if (asset && json_str(asset, "digest", digest, sizeof digest) &&
                 !strncmp(digest, "sha256:", 7) && strlen(digest) == 71) {
@@ -145,45 +150,89 @@ static BOOL sha256_matches(const void *data, DWORD len, const char *hex)
     return !_stricmp(got, hex);
 }
 
+/* Положить скачанный файл на место exe. Работающий exe нельзя перезаписать, но можно переименовать. */
+static BOOL place_exe(const WCHAR *exe, const void *data, DWORD len)
+{
+    WCHAR fresh[MAX_PATH + 8], old[MAX_PATH + 8];
+    swprintf(fresh, MAX_PATH + 8, L"%ls.new", exe);
+    swprintf(old, MAX_PATH + 8, L"%ls.old", exe);
+    HANDLE f = CreateFileW(fresh, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        logf_(L"обновление: нельзя создать %ls (ошибка %lu)", fresh, GetLastError());
+        return FALSE;
+    }
+    DWORD wr = 0;
+    BOOL ok = WriteFile(f, data, len, &wr, NULL) && wr == len;
+    CloseHandle(f);
+    if (!ok) {
+        logf_(L"обновление: не удалось записать %ls (ошибка %lu)", fresh, GetLastError());
+        DeleteFileW(fresh);
+        return FALSE;
+    }
+    BOOL existed = GetFileAttributesW(exe) != INVALID_FILE_ATTRIBUTES;
+    if (existed && !MoveFileExW(exe, old, MOVEFILE_REPLACE_EXISTING)) {
+        logf_(L"обновление: не удалось переименовать %ls (ошибка %lu)", exe, GetLastError());
+        DeleteFileW(fresh);
+        return FALSE;
+    }
+    if (!MoveFileExW(fresh, exe, 0)) {
+        logf_(L"обновление: не удалось подставить новый exe (ошибка %lu)", GetLastError());
+        if (existed) MoveFileExW(old, exe, 0);
+        DeleteFileW(fresh);
+        return FALSE;
+    }
+    wcscpy(g_installedPath, exe);
+    return TRUE;
+}
+
+/* Запасное место, если рядом с exe писать нельзя (Program Files, защищённые папки). */
+static BOOL fallback_path(WCHAR *out)
+{
+    WCHAR dir[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"ANTIZOOM_INSTALL_DIR", dir, MAX_PATH - 16); /* для тестов */
+    if (!n || n >= MAX_PATH - 16) {
+        if (SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, dir) != S_OK || wcslen(dir) > MAX_PATH - 40)
+            return FALSE;
+        wcscat(dir, L"\\Programs\\AntiZoom");
+    }
+    SHCreateDirectoryExW(NULL, dir, NULL);
+    swprintf(out, MAX_PATH, L"%ls\\AntiZoom.exe", dir);
+    return TRUE;
+}
+
 static BOOL install_once(void)
 {
     char path8[160];
-    WCHAR path[160], exe[MAX_PATH], fresh[MAX_PATH + 8], old[MAX_PATH + 8];
+    WCHAR path[160], exe[MAX_PATH], other[MAX_PATH];
     snprintf(path8, sizeof path8, "/" REPO_PATH "/releases/download/%s/AntiZoom.exe", g_newTag);
     MultiByteToWideChar(CP_UTF8, 0, path8, -1, path, 160);
 
     DWORD len = 0;
-    char *data = http_get(L"github.com", path, 64 * 1024 * 1024, &len);
-    if (!data) { logf_(L"обновление: не удалось скачать файл"); return FALSE; }
+    char *data = NULL;
+    for (int i = 0; i < 3 && !data; i++) {
+        if (i) Sleep(2000);
+        data = http_get(L"github.com", path, 64 * 1024 * 1024, &len);
+    }
+    if (!data) {
+        g_updError = L"файл не скачивается";
+        return FALSE;
+    }
     if (len < 1024 || data[0] != 'M' || data[1] != 'Z' || !sha256_matches(data, len, g_newSha)) {
-        logf_(L"обновление: контрольная сумма не совпала");
+        logf_(L"обновление: контрольная сумма не совпала (получено %lu байт)", len);
+        g_updError = L"файл скачался повреждённым";
         free(data);
         return FALSE;
     }
 
     GetModuleFileNameW(NULL, exe, MAX_PATH);
-    swprintf(fresh, MAX_PATH + 8, L"%ls.new", exe);
-    swprintf(old, MAX_PATH + 8, L"%ls.old", exe);
-    HANDLE f = CreateFileW(fresh, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    DWORD wr = 0;
-    BOOL ok = f != INVALID_HANDLE_VALUE && WriteFile(f, data, len, &wr, NULL) && wr == len;
-    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    BOOL ok = place_exe(exe, data, len);
+    if (!ok && fallback_path(other) && _wcsicmp(other, exe)) {
+        ok = place_exe(other, data, len);
+        if (ok) logf_(L"обновление: новая версия установлена в %ls", other);
+    }
     free(data);
-    if (!ok) { logf_(L"обновление: нет доступа на запись рядом с exe"); DeleteFileW(fresh); return FALSE; }
-
-    /* работающий exe нельзя перезаписать, но можно переименовать */
-    if (!MoveFileExW(exe, old, MOVEFILE_REPLACE_EXISTING)) {
-        logf_(L"обновление: не удалось переименовать exe (%lu)", GetLastError());
-        DeleteFileW(fresh);
-        return FALSE;
-    }
-    if (!MoveFileExW(fresh, exe, 0)) {
-        logf_(L"обновление: не удалось подставить новый exe (%lu)", GetLastError());
-        MoveFileExW(old, exe, 0);
-        DeleteFileW(fresh);
-        return FALSE;
-    }
-    return TRUE;
+    if (!ok) g_updError = L"нет доступа к файлам";
+    return ok;
 }
 
 static DWORD WINAPI install_thread(LPVOID unused)
@@ -205,14 +254,16 @@ static void update_install(void)
 /* Запустить уже подменённый exe; он дождётся, пока мы выйдем. */
 static BOOL update_relaunch(void)
 {
-    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 32];
-    GetModuleFileNameW(NULL, exe, MAX_PATH);
-    size_t n = wcslen(exe);
-    if (n > 4 && !_wcsicmp(exe + n - 4, L".old")) exe[n - 4] = 0;
+    const WCHAR *exe = g_installedPath;
+    WCHAR cmd[MAX_PATH + 32];
     swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --updated", exe);
     STARTUPINFOW si = { .cb = sizeof si };
     PROCESS_INFORMATION pi;
-    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return FALSE;
+    if (!CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        logf_(L"обновление: новая версия не запустилась (ошибка %lu)", GetLastError());
+        g_updError = L"новая версия не запустилась";
+        return FALSE;
+    }
     AllowSetForegroundWindow(pi.dwProcessId);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
