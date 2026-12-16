@@ -596,7 +596,8 @@ static void tray_add(void)
 {
     g_nid = (NOTIFYICONDATAW){ .cbSize = sizeof g_nid, .hWnd = g_main, .uID = 1,
         .uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP, .uCallbackMessage = WM_TRAY,
-        .hIcon = LoadIconW(NULL, (LPCWSTR)IDI_SHIELD) };
+        .hIcon = (HICON)LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED) };
     wcscpy(g_nid.szTip, g_paused ? L"AntiZoom (защита выключена)" : L"AntiZoom");
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 }

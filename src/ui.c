@@ -430,7 +430,7 @@ static void ui_show(BOOL activate)
         if (!registered) {
             WNDCLASSW wc = { .lpfnWndProc = ui_proc, .hInstance = GetModuleHandleW(NULL),
                              .lpszClassName = L"AntiZoomUI", .hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW),
-                             .hIcon = LoadIconW(NULL, (LPCWSTR)IDI_SHIELD) };
+                             .hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1)) };
             RegisterClassW(&wc);
             registered = TRUE;
         }

@@ -1,3 +1,5 @@
+<img src="assets/icon.png" width="96" alt="">
+
 # AntiZoom
 
 Фоновая утилита для Windows 10/11, которая не даёт Zoom мешать работе. Один файл, без установки, без прав администратора, без внедрения в Zoom.
@@ -16,7 +18,7 @@
 
 ## Управление
 
-Клик по значку щита в трее открывает окно: счётчик, защита, закрытие после конференции и его задержка, автозапуск, обновления. Правый клик: быстрое выключение защиты и выход.
+Клик по значку AntiZoom в трее открывает окно: счётчик, защита, закрытие после конференции и его задержка, автозапуск, обновления. Правый клик: быстрое выключение защиты и выход.
 
 Из командной строки: `--tray` (запустить без окна), `--install` (включить автозапуск), `--uninstall` (убрать автозапуск и закрыть), `--quit` (закрыть).
 
@@ -37,7 +39,8 @@
 MinGW-w64:
 
 ```
-gcc -O2 -s -municode -mwindows -static src/antizoom.c -o dist/AntiZoom.exe -ldwmapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lgdiplus -lwinhttp -lbcrypt
+windres src/app.rc -O coff -o dist/app.res
+gcc -O2 -s -municode -mwindows -static src/antizoom.c dist/app.res -o dist/AntiZoom.exe -ldwmapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lgdiplus -lwinhttp -lbcrypt
 ```
 
 Номер версии задаётся в `src/update.c` (`APP_VERSION`). Релиз: тег `vX.Y.Z` и приложенный файл с именем `AntiZoom.exe`.
