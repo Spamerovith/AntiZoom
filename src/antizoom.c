@@ -58,6 +58,7 @@ static HANDLE g_worker;
 static BOOL  g_inMeeting, g_paused, g_engaged, g_shellFg, g_timerOn;
 static BOOL      g_switcherIntent, g_meetSeen;   /* seen: пользователь уже заходил в эту конференцию */
 static ULONGLONG g_placeUntil;
+static BOOL      g_startup;   /* идёт первичный осмотр окон при запуске */
 static ULONGLONG g_watchUntil;
 static int       g_stuck;
 static ULONGLONG g_endSince, g_intentZoom, g_intentLaunch;
@@ -113,12 +114,22 @@ static BOOL pid_path(DWORD pid, WCHAR *out)
     return ok;
 }
 
+/* Тестовая сборка (-DAZ_TEST) видит только поддельный Zoom из папки ...\FakeZoom\bin
+   и не трогает настоящий, даже если тот запущен. */
+#ifdef AZ_TEST
+#define AZ_ZOOM_DIR L"\\fakezoom\\bin"
+#define AZ_NAME     L"AntiZoomTest"
+#else
+#define AZ_ZOOM_DIR L"\\zoom\\bin"
+#define AZ_NAME     L"AntiZoom"
+#endif
+
 static BOOL path_is_zoom(const WCHAR *path)
 {
     WCHAR low[MAX_PATH];
     wcscpy(low, path);
     CharLowerW(low);
-    return wcsstr(low, L"\\zoom\\bin") != NULL;
+    return wcsstr(low, AZ_ZOOM_DIR) != NULL;
 }
 
 static BOOL is_zoom_window(HWND h)
@@ -150,7 +161,16 @@ static const WCHAR *const MEETING_CLASSES[] = {
 static const WCHAR *const MEETING_AUX_CLASSES[] = {
     L"ZPFloatVideoWndClass", L"ConfMultiTabFloatWndClass", L"ZPToolBarParentWnd", L"ZPToolBarParentWndClass", L"VideoFrameWndClass",
     L"ZPFloatToolbarClass", L"VideoFrameWnd", L"zWaitingMeetingIDWndClass",
-    L"zBOLeaveWndClass", L"zLeaveWndClass", L"ZPSFloatbarWndClass", NULL };
+    L"zBOLeaveWndClass", L"zLeaveWndClass", L"ZPSFloatbarWndClass",
+    /* подключение после зала ожидания: Zoom перезапускает процесс конференции */
+    L"zCommonConnectingWndClass", L"zConnectingWndClass", L"ZPConnectingWnd",
+    /* демонстрация экрана: окно конференции скрыто, видны только эти */
+    L"CZBCShareToolbarWindow", L"CZBCShareAudiobarWindow", L"ZBCShareSelectWindowClass",
+    L"ZShareFactorToolBarClass", L"ZPShareEntranceClass", L"AnnotationToolBar", NULL };
+/* Служебные окна без содержимого: по ним нельзя судить, идёт ли конференция. */
+static const WCHAR *const NOISE_CLASSES[] = {
+    L"tooltips_class32", L"SysShadow", L"#32768", L"zoom_acc_notify_wnd",
+    L"zoom_pt_notification_app_bar_wnd", L"GrabFocusWindow", NULL };
 static const WCHAR *const HOME_CLASSES[] = {
     L"ZPPTMainFrmWndClassEx", L"ZPPTEnhanceLoginMainWindowClassEx", NULL };
 static const WCHAR *const TASKBAR_CLASSES[] = {
@@ -376,6 +396,8 @@ static BOOL CALLBACK arm_hidden(HWND h, LPARAM lp)
     return TRUE;
 }
 
+static void meeting_over(void);
+
 static void kill_zoom(void)
 {
     if (!g_zoomDir[0]) return;
@@ -404,23 +426,77 @@ static void kill_zoom(void)
     }
     logf_(L"конференция окончена -> Zoom закрыт (процессов: %d)", n);
     if (n) { store_save_int(L"Closed", ++g_cfg.closed); ui_refresh(); }
-    g_inMeeting = FALSE;
-    g_endSince = 0;
-    g_nMeet = 0;
+    meeting_over();
     g_engaged = FALSE;
     give_focus_back();
     ensure_timer();
 }
 
+static void note_meeting_window(HWND h);
+
+/*
+ * Идёт ли конференция, хотя основные окна скрыты. Новый Zoom ведёт конференцию
+ * в отдельном процессе (Zoom.exe --action=...), демонстрацию экрана - в CptHost.exe,
+ * а главное окно живёт в первом процессе. Поэтому кроме известных классов считаем
+ * живой конференцией любое заметное окно Zoom из процесса без главного окна:
+ * окно подключения после зала ожидания, панель демонстрации экрана и всё,
+ * что появится в новых версиях Zoom.
+ */
+typedef struct {
+    DWORD home[16];
+    int   nHome;
+    BOOL  alive;
+    WCHAR why[128];
+} MeetScan;
+
+static BOOL CALLBACK find_home_pids(HWND h, LPARAM lp)
+{
+    MeetScan *s = (MeetScan *)lp;
+    WCHAR cls[128];
+    DWORD pid = 0;
+    if (s->nHome < (int)ARRAYSIZE(s->home) && GetClassNameW(h, cls, 128) && class_in(cls, HOME_CLASSES) &&
+        GetWindowThreadProcessId(h, &pid) && is_zoom_window(h))
+        s->home[s->nHome++] = pid;
+    return TRUE;
+}
+
 static BOOL CALLBACK find_aux(HWND h, LPARAM lp)
 {
+    MeetScan *s = (MeetScan *)lp;
     WCHAR cls[128];
-    if (IsWindowVisible(h) && GetClassNameW(h, cls, 128) &&
-        (class_in(cls, MEETING_AUX_CLASSES) || class_in(cls, MEETING_CLASSES)) && is_zoom_window(h)) {
-        *(BOOL *)lp = TRUE;
+    if (!IsWindowVisible(h) || !GetClassNameW(h, cls, 128)) return TRUE;
+    BOOL meeting = class_in(cls, MEETING_CLASSES);
+    if (meeting || class_in(cls, MEETING_AUX_CLASSES)) {
+        if (!is_zoom_window(h)) return TRUE;
+        /* окно конференции показалось без события (или в новом процессе) - запоминаем */
+        if (meeting) note_meeting_window(h);
+        s->alive = TRUE;
+        wcscpy(s->why, cls);
         return FALSE;
     }
-    return TRUE;
+    if (class_in(cls, HOME_CLASSES) || class_in(cls, NOISE_CLASSES) || IsIconic(h)) return TRUE;
+    RECT r;
+    if (!GetWindowRect(h, &r) || r.right - r.left < 40 || r.bottom - r.top < 40) return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    for (int i = 0; i < s->nHome; i++)
+        if (s->home[i] == pid) return TRUE;
+    if (!is_zoom_window(h)) return TRUE;
+    s->alive = TRUE;
+    wcscpy(s->why, cls);
+    return FALSE;
+}
+
+/* Главные окна, которые мы спрятали в конце конференции: вернуть, если она продолжилась. */
+static HWND g_hidHome[8];
+static int  g_nHidHome;
+
+static void hide_home_window(HWND h)
+{
+    for (int i = 0; i < g_nHidHome; i++)
+        if (g_hidHome[i] == h) { ShowWindowAsync(h, SW_HIDE); return; }
+    if (g_nHidHome < (int)ARRAYSIZE(g_hidHome)) g_hidHome[g_nHidHome++] = h;
+    ShowWindowAsync(h, SW_HIDE);
 }
 
 static BOOL CALLBACK hide_home(HWND h, LPARAM lp)
@@ -428,25 +504,53 @@ static BOOL CALLBACK hide_home(HWND h, LPARAM lp)
     (void)lp;
     WCHAR cls[128];
     if (IsWindowVisible(h) && GetClassNameW(h, cls, 128) && class_in(cls, HOME_CLASSES) && is_zoom_window(h))
-        ShowWindowAsync(h, SW_HIDE);
+        hide_home_window(h);
     return TRUE;
+}
+
+static void restore_home(void)
+{
+    for (int i = 0; i < g_nHidHome; i++) {
+        HWND h = g_hidHome[i];
+        if (!IsWindow(h) || IsWindowVisible(h)) continue;
+        ShowWindowAsync(h, SW_SHOWNA);
+        push_back(h);
+    }
+    g_nHidHome = 0;
+}
+
+static void meeting_over(void)
+{
+    g_inMeeting = FALSE;
+    g_endSince = 0;
+    g_nMeet = 0;
+    g_nHidHome = 0;
 }
 
 static void check_meeting(void)
 {
     if (!g_inMeeting) return;
-    BOOL alive = FALSE;
+    MeetScan s = { .alive = FALSE };
     for (int i = 0; i < g_nMeet; ) {
         if (!IsWindow(g_meet[i])) { g_meet[i] = g_meet[--g_nMeet]; continue; }
-        if (IsWindowVisible(g_meet[i])) alive = TRUE;
+        if (IsWindowVisible(g_meet[i])) s.alive = TRUE;
         i++;
     }
-    if (!alive) EnumWindows(find_aux, (LPARAM)&alive);
-    if (alive) {
-        if (g_endSince) logf_(L"окна конференции вернулись, закрытие отменено");
+    if (!s.alive) {
+        EnumWindows(find_home_pids, (LPARAM)&s);
+        EnumWindows(find_aux, (LPARAM)&s);
+    }
+    static WCHAR lastWhy[128];
+    if (s.alive) {
+        if (g_endSince) logf_(L"окна конференции вернулись [%ls], закрытие отменено", s.why);
+        else if (s.why[0] && wcscmp(s.why, lastWhy))
+            logf_(L"окно конференции скрыто, конференция идёт [%ls]", s.why);
+        wcscpy(lastWhy, s.why);
+        if (g_endSince) restore_home();
         g_endSince = 0;
         return;
     }
+    lastWhy[0] = 0;
     ULONGLONG now = GetTickCount64();
     if (!g_endSince) {
         g_endSince = now;
@@ -454,11 +558,7 @@ static void check_meeting(void)
         if (!g_paused && g_cfg.closeAfter) EnumWindows(hide_home, 0);
     } else if (now - g_endSince >= (ULONGLONG)g_cfg.delaySec * 1000 && !g_paused) {
         if (g_cfg.closeAfter) kill_zoom();
-        else {
-            g_inMeeting = FALSE;
-            g_endSince = 0;
-            g_nMeet = 0;
-        }
+        else meeting_over();
     }
 }
 
@@ -467,11 +567,20 @@ static void note_meeting_window(HWND h)
     for (int i = 0; i < g_nMeet; i++)
         if (g_meet[i] == h) return;
     if (g_nMeet < (int)ARRAYSIZE(g_meet)) g_meet[g_nMeet++] = h;
-    g_meetSeen = g_engaged;
-    g_placeUntil = GetTickCount64() + 5000;
-    place_on_monitor(h);
-    if (!g_inMeeting) logf_(L"конференция началась");
+    if (g_startup) {
+        /* конференция шла до запуска AntiZoom (перезапуск, обновление): пользователь
+           в ней уже был - не трогаем ни размер окна, ни монитор */
+        g_meetSeen = TRUE;
+        g_placeUntil = 0;
+        if (!g_inMeeting) logf_(L"идёт конференция, начатая до запуска");
+    } else {
+        g_meetSeen = g_engaged;
+        g_placeUntil = GetTickCount64() + 5000;
+        place_on_monitor(h);
+        if (!g_inMeeting) logf_(L"конференция началась");
+    }
     g_inMeeting = TRUE;
+    if (g_endSince) restore_home();
     g_endSince = 0;
     ensure_timer();
 }
@@ -505,9 +614,11 @@ static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LO
                 push_back(h);
             } else if (!g_paused) {
                 g_engaged = TRUE;
-                if (meeting) g_meetSeen = TRUE;
                 guard_release_all();
             }
+            /* окно конференции бывает показано без события EVENT_OBJECT_SHOW */
+            if (meeting && IsWindowVisible(h)) note_meeting_window(h);
+            if (meeting && g_engaged) g_meetSeen = TRUE;
         } else if (is_shell_window(h, cls)) {
             g_shellFg = TRUE;
             if (class_in(cls, SWITCHER_CLASSES)) {
@@ -544,7 +655,7 @@ static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LO
     logf_(L"окно Zoom показано [%ls]", cls);
     if (meeting) note_meeting_window(h);
     if (g_endSince && !g_paused && g_cfg.closeAfter && class_in(cls, HOME_CLASSES)) {
-        ShowWindowAsync(h, SW_HIDE);
+        hide_home_window(h);
         return;
     }
     if (!should_suppress(meeting)) return;
@@ -770,21 +881,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     if (wcsstr(cmd, L"--install"))   { autostart_set(TRUE);  return 0; }
     if (wcsstr(cmd, L"--uninstall")) {
         autostart_set(FALSE);
-        HWND w = FindWindowW(L"AntiZoomWnd", NULL);
+        HWND w = FindWindowW(AZ_NAME L"Wnd", NULL);
         if (w) PostMessageW(w, WM_CLOSE, 0, 0);
         return 0;
     }
     if (wcsstr(cmd, L"--quit")) {
-        HWND w = FindWindowW(L"AntiZoomWnd", NULL);
+        HWND w = FindWindowW(AZ_NAME L"Wnd", NULL);
         if (w) PostMessageW(w, WM_CLOSE, 0, 0);
         return 0;
     }
     BOOL updated = wcsstr(cmd, L"--updated") != NULL;
-    HANDLE mutex = CreateMutexW(NULL, FALSE, L"Local\\AntiZoom.SingleInstance");
+    HANDLE mutex = CreateMutexW(NULL, FALSE, L"Local\\" AZ_NAME L".SingleInstance");
     /* после обновления ждём, пока выйдет прежняя версия */
     DWORD got = WaitForSingleObject(mutex, updated ? 15000 : 0);
     if (got != WAIT_OBJECT_0 && got != WAIT_ABANDONED) {
-        HWND w = FindWindowW(L"AntiZoomWnd", NULL);
+        HWND w = FindWindowW(AZ_NAME L"Wnd", NULL);
         if (w && !wcsstr(cmd, L"--tray")) {
             DWORD pid = 0;
             GetWindowThreadProcessId(w, &pid);
@@ -804,7 +915,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         DeleteFileW(old);
     }
 
-    WNDCLASSW wc = { .lpfnWndProc = wndproc, .hInstance = inst, .lpszClassName = L"AntiZoomWnd" };
+    WNDCLASSW wc = { .lpfnWndProc = wndproc, .hInstance = inst, .lpszClassName = AZ_NAME L"Wnd" };
     RegisterClassW(&wc);
     g_main = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"AntiZoom", WS_POPUP,
                              0, 0, 0, 0, NULL, NULL, inst, NULL);
@@ -827,7 +938,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     if (fg) {
         if (is_zoom_window(fg)) g_engaged = TRUE; else g_userWnd = fg;
     }
+    g_startup = TRUE;
     EnumWindows(initial_scan, 0);
+    g_startup = FALSE;
     if (!g_engaged) EnumWindows(arm_hidden, 0);
 
     const DWORD f = WINEVENT_OUTOFCONTEXT;
