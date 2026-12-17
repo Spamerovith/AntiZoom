@@ -19,12 +19,15 @@
 #define _UNICODE
 #endif
 #define _WIN32_WINNT 0x0A00
+#define COBJMACROS
 #include <windows.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
 #include <dwmapi.h>
 #include <shlobj.h>
 #include <sddl.h>
+#include <oleacc.h>
+#include <wincrypt.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <gdiplus.h>
@@ -61,6 +64,14 @@ static BOOL      g_switcherIntent, g_meetSeen;   /* seen: пользовател
 static ULONGLONG g_placeUntil;
 static BOOL      g_startup;   /* идёт первичный осмотр окон при запуске */
 static BOOL      g_realMeet;  /* было окно самой конференции, а не только предпросмотр */
+/* Явные признаки конца: пользователь подтвердил выход (окно "Покинуть конференцию")
+   или закрыл предпросмотр и процесс конференции завершился. Тогда Zoom закрывается сразу. */
+static HWND      g_leaveWnd;
+static ULONGLONG g_leaveAt, g_leaveGoneAt;
+static DWORD     g_previewPids[4];
+static HWND      g_raiseWnd;      /* предпросмотр: поднять поверх ещё раз, когда Zoom его дорисует */
+static ULONGLONG g_raiseAt;
+static int       g_nPreviewPids;
 static ULONGLONG g_watchUntil;
 static int       g_stuck;
 static ULONGLONG g_endSince, g_intentZoom, g_intentLaunch;
@@ -82,6 +93,26 @@ static void logf_(const WCHAR *fmt, ...)
     int m = _vsnwprintf(line + n, 630 - n, fmt, a);
     va_end(a);
     n = m < 0 ? 630 : n + m;
+    line[n] = 0;
+    /* путь к профилю содержит имя учётной записи - в журнал (его могут переслать) не пишем */
+    static WCHAR prof[MAX_PATH];
+    static size_t plen;
+    if (!plen) {
+        DWORD k = GetEnvironmentVariableW(L"USERPROFILE", prof, MAX_PATH);
+        plen = k && k < MAX_PATH ? k : (size_t)-1;
+    }
+    if (plen != (size_t)-1 && plen > 3) {
+        static const WCHAR rep[] = L"%USERPROFILE%";
+        WCHAR out[640];
+        size_t o = 0;
+        for (const WCHAR *p = line; *p && o < 600; ) {
+            if (!_wcsnicmp(p, prof, plen)) { wcscpy(out + o, rep); o += ARRAYSIZE(rep) - 1; p += plen; }
+            else out[o++] = *p++;
+        }
+        out[o] = 0;
+        wcscpy(line, out);
+        n = (int)o;
+    }
     line[n++] = L'\r'; line[n++] = L'\n';
 
     char utf8[2000];
@@ -226,7 +257,8 @@ static void ensure_timer(void)
         if (g_timerOn) { KillTimer(g_main, TIMER_TICK); g_timerOn = FALSE; }
         return;
     }
-    SetTimer(g_main, TIMER_TICK, active ? 15 : g_inMeeting && (!g_meetSeen || GetTickCount64() < g_placeUntil) ? 250 : 1000, NULL);
+    SetTimer(g_main, TIMER_TICK, active ? 15 : g_endSince ? 50 :
+             g_inMeeting && (!g_meetSeen || GetTickCount64() < g_placeUntil) ? 250 : 1000, NULL);
     g_timerOn = TRUE;
 }
 
@@ -517,6 +549,9 @@ static BOOL CALLBACK find_aux(HWND h, LPARAM lp)
     return FALSE;
 }
 
+#include "schedule.c"
+#include "schedui.c"
+
 /* Главные окна, которые мы спрятали в конце конференции: вернуть, если она продолжилась.
    Возвращаем только те, что были открыты ещё до конференции: окно, которое Zoom сам
    показал в её конце, не возвращаем - иначе при быстром перезаходе оно вылезает. */
@@ -571,6 +606,32 @@ static void meeting_over(void)
     g_nHidHome = 0;
     g_nHomeOpen = 0;
     g_realMeet = FALSE;
+    g_leaveWnd = NULL;
+    g_leaveAt = g_leaveGoneAt = 0;
+    g_nPreviewPids = 0;
+}
+
+static BOOL pid_alive(DWORD pid)
+{
+    HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    if (!p) return FALSE;
+    BOOL alive = WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+    CloseHandle(p);
+    return alive;
+}
+
+/* Конец конференции точно наступил: можно закрывать Zoom без задержки. */
+static BOOL end_is_certain(ULONGLONG now)
+{
+    /* пользователь нажал "Покинуть" (окно подтверждения закрылось только что) */
+    if (g_leaveAt && (!g_leaveGoneAt || now - g_leaveGoneAt < 3000)) return TRUE;
+    /* был только предпросмотр, и его процесс завершился: вход отменён */
+    if (!g_realMeet && g_nPreviewPids) {
+        for (int i = 0; i < g_nPreviewPids; i++)
+            if (pid_alive(g_previewPids[i])) return FALSE;
+        return TRUE;
+    }
+    return FALSE;
 }
 
 static void check_meeting(void)
@@ -587,6 +648,14 @@ static void check_meeting(void)
         EnumWindows(find_aux, (LPARAM)&s);
     }
     static WCHAR lastWhy[128];
+    ULONGLONG now = GetTickCount64();
+    if (g_leaveAt) {
+        /* окно "Покинуть" закрыли, а конференция осталась - выход отменили */
+        BOOL shown = g_leaveWnd && IsWindow(g_leaveWnd) && IsWindowVisible(g_leaveWnd);
+        if (shown) g_leaveGoneAt = 0;
+        else if (!g_leaveGoneAt) g_leaveGoneAt = now;
+        else if (s.alive && now - g_leaveGoneAt > 3000) g_leaveAt = 0;
+    }
     if (s.alive) {
         if (g_endSince) logf_(L"окна конференции вернулись [%ls], закрытие отменено", s.why);
         else if (s.why[0] && wcscmp(s.why, lastWhy))
@@ -597,13 +666,18 @@ static void check_meeting(void)
         return;
     }
     lastWhy[0] = 0;
-    ULONGLONG now = GetTickCount64();
     if (!g_endSince) {
         g_endSince = now;
         logf_(L"окна конференции исчезли");
         if (!g_paused && g_cfg.closeAfter) EnumWindows(hide_home, 0);
-    } else if (now - g_endSince >= max((ULONGLONG)g_cfg.delaySec * 1000, g_realMeet ? 0 : PREVIEW_GRACE_MS) &&
-               !g_paused) {
+        ensure_timer();
+    }
+    if (g_paused) return;
+    if (end_is_certain(now)) {
+        logf_(g_leaveAt ? L"вы вышли из конференции" : L"вход в конференцию отменён");
+        if (g_cfg.closeAfter) kill_zoom();
+        else meeting_over();
+    } else if (now - g_endSince >= max((ULONGLONG)g_cfg.delaySec * 1000, g_realMeet ? 0 : PREVIEW_GRACE_MS)) {
         if (g_cfg.closeAfter) kill_zoom();
         else meeting_over();
     }
@@ -622,6 +696,13 @@ static void note_meeting_window(HWND h)
     }
     BOOL wasReal = g_realMeet;
     if (_wcsicmp(cls, PREVIEW_CLASS)) g_realMeet = TRUE;
+    else {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        BOOL known = FALSE;
+        for (int i = 0; i < g_nPreviewPids; i++) known |= g_previewPids[i] == pid;
+        if (pid && !known && g_nPreviewPids < (int)ARRAYSIZE(g_previewPids)) g_previewPids[g_nPreviewPids++] = pid;
+    }
     if (g_startup) {
         /* конференция шла до запуска AntiZoom (перезапуск, обновление): пользователь
            в ней уже был - не трогаем ни размер окна, ни монитор */
@@ -632,8 +713,11 @@ static void note_meeting_window(HWND h)
         g_meetSeen = g_engaged;
         g_placeUntil = GetTickCount64() + 5000;
         place_on_monitor(h);
-        if (is_preview(cls) && !g_paused)
+        if (is_preview(cls) && !g_paused) {
             SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            g_raiseWnd = h;
+            g_raiseAt = GetTickCount64() + 300;
+        }
         if (!g_inMeeting || (g_realMeet && !wasReal))
             logf_(g_realMeet ? L"конференция началась" : L"предпросмотр перед входом в конференцию");
     }
@@ -650,8 +734,13 @@ static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LO
     if (!h || obj != OBJID_WINDOW || child != CHILDID_SELF) return;
 
     if (ev == EVENT_OBJECT_DESTROY || ev == EVENT_OBJECT_HIDE) {
-        for (int i = 0; i < g_nMeet; i++)
-            if (g_meet[i] == h) { check_meeting(); break; }
+        BOOL ours = h == g_leaveWnd;
+        for (int i = 0; i < g_nMeet && !ours; i++) ours = g_meet[i] == h;
+        /* во время конференции любое скрытое окно может быть последним окном Zoom -
+           проверяем сразу, а не на следующем тике (не чаще раза в 30 мс) */
+        static ULONGLONG last;
+        ULONGLONG now = GetTickCount64();
+        if (ours || (g_inMeeting && now - last >= 30)) { last = now; check_meeting(); }
         return;
     }
 
@@ -715,6 +804,12 @@ static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LO
 
     if (!IsWindowVisible(h)) return;
     logf_(L"окно Zoom показано [%ls]", cls);
+    passcode_watch(h, cls);
+    if (g_inMeeting && !_wcsicmp(cls, L"zLeaveWndClass")) {
+        g_leaveWnd = h;
+        g_leaveAt = GetTickCount64();
+        g_leaveGoneAt = 0;
+    }
     if (meeting) note_meeting_window(h);
     if (is_preview(cls)) return;
     if (g_endSince && !g_paused && g_cfg.closeAfter && class_in(cls, HOME_CLASSES)) {
@@ -761,6 +856,11 @@ static void on_tick(void)
             }
             guard_release(i);
         } else i++;
+    }
+    if (g_raiseAt && now >= g_raiseAt) {
+        g_raiseAt = 0;
+        if (IsWindow(g_raiseWnd) && IsWindowVisible(g_raiseWnd) && !g_paused)
+            SetWindowPos(g_raiseWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
     watch_meeting_windows(now);
     check_meeting();
@@ -997,6 +1097,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     g_paused = !store_get_int(L"Protect", 1);
+    sched_load();
     {
         WCHAR old[MAX_PATH + 8];
         GetModuleFileNameW(NULL, old, MAX_PATH);

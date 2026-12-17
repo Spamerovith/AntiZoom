@@ -23,13 +23,13 @@
 #define CHART_H    210
 #define CHART_WEEKS 26
 #define LEFT_DP    (140 + JOIN_H + 16 + CHART_H + 16 + 36)
-#define RIGHT_DP   (20 + (UI_ROW * 2 + 92) + 16 + 96 + 16 + UI_ROW * 2)
+#define RIGHT_DP   (20 + (UI_ROW * 2 + 92) + 16 + 96 + 16 + UI_ROW * 2 + 16 + UI_ROW)
 
 /* порядок - порядок обхода клавишей Tab */
 enum { H_NONE = -1, H_MIC, H_CAM, H_ADMIN, H_ALWAYS, H_TAB0, H_TAB1, H_TAB2, H_RESET_NUM, H_RESET_ALL,
        H_INSTALL, H_PROTECT, H_CLOSE, H_DELAY0, H_DELAY1, H_DELAY2, H_DELAY3,
        H_MON0, H_MON1, H_MON2, H_MON3, H_MON4, H_MON5,
-       H_AUTOSTART, H_UPDATES, H_CHECK, H_LOG, H_COUNT };
+       H_AUTOSTART, H_UPDATES, H_SCHED, H_CHECK, H_LOG, H_COUNT };
 enum { TIMER_ANIM = 2, TIMER_DISARM };
 
 static const int DELAYS[4] = { 3, 6, 15, 30 };
@@ -44,6 +44,8 @@ static int       g_chartMode, g_chartHover = -1;
 static struct { int x, y, pitch, cols, first; } g_chart;
 
 static void set_protection(BOOL on);
+static int  g_nSched;
+static void sched_show(void);
 static BOOL autostart_get(void);
 static void autostart_set(BOOL on);
 static void open_log(void);
@@ -612,7 +614,7 @@ static int draw_settings(GpGraphics *g, HDC dc, int L, int R, int y)
                 round_rect(g, C_LINE, (float)L + px(16), (float)y, (float)(R - L - px(32)), (float)px(1), px(1) / 2.f);
                 round_rect(g, C_CANVAS, (float)L + px(16), (float)y + px(40), (float)(R - L - px(32)), (float)px(36), (float)px(18));
             } else {
-                text(dc, g_fSmall, C_MUTED, L"Закрывать через", (RECT){ L + px(16), y + px(10), R, y + px(34) }, DT_VCENTER);
+                text(dc, g_fSmall, C_MUTED, L"Сразу, если вы вышли сами; иначе через", (RECT){ L + px(16), y + px(10), R, y + px(34) }, DT_VCENTER);
             }
             int x0 = L + px(16 + 3), sw = (R - L - px(38)) / 4;
             for (int k = 0; k < 4; k++) {
@@ -632,7 +634,22 @@ static int draw_settings(GpGraphics *g, HDC dc, int L, int R, int y)
             y += px(92) + px(16);
         }
     }
-    return y;
+
+    /* пароли по расписанию: открывает отдельное окно */
+    y += px(16);
+    RECT row = { L, y, R, y + px(UI_ROW) };
+    g_hit[H_SCHED] = row;
+    if (g) {
+        round_rect(g, C_TILE, (float)L, (float)y, (float)(R - L), (float)px(UI_ROW), (float)px(UI_RADIUS));
+        if (g_hot == H_SCHED || g_down == H_SCHED)
+            round_rect(g, C_HOVER, (float)L + px(4), (float)y + px(4), (float)(R - L - px(8)), (float)px(UI_ROW - 8), (float)px(12));
+        if (g_focus == H_SCHED) focus_ring(g, row, 14);
+    } else {
+        text(dc, g_fBody, C_TEXT, L"Пароли по расписанию", (RECT){ L + px(16), y, R - px(64), y + px(UI_ROW) }, DT_VCENTER);
+        if (g_nSched) swprintf(buf, 128, L"%d  ›", g_nSched); else wcscpy(buf, L"нет  ›");
+        text(dc, g_fBody, C_MUTED, buf, (RECT){ R - px(100), y, R - px(16), y + px(UI_ROW) }, DT_RIGHT | DT_VCENTER);
+    }
+    return y + px(UI_ROW);
 }
 
 /* Один проход: фигуры (dc == NULL) или текст (g == NULL) - GDI и GDI+ не смешиваем. */
@@ -740,6 +757,7 @@ static void activate_item(int id)
     case H_MIC: join_toggle(FALSE); break;
     case H_CAM: join_toggle(TRUE); break;
     case H_ADMIN: admin_restart(); break;
+    case H_SCHED: sched_show(); break;
     case H_ALWAYS:
         if (g_elevated) admin_always_on();   /* права уже есть - задачу заводим сразу */
         else g_adminTick = !g_adminTick;

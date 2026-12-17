@@ -21,13 +21,14 @@
  *
  * Сборка и запуск (из папки Исходники):
  *   windres src/app.rc -O coff -o dist/app.res
- *   gcc -O2 -municode -mwindows -static -DAZ_TEST src/antizoom.c dist/app.res -o dist/AntiZoomTest.exe -ldwmapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lgdiplus -lwinhttp -lbcrypt -lole32
- *   gcc -O2 -municode tests/meeting.c -o dist/meeting.exe -lgdi32
+ *   gcc -O2 -municode -mwindows -static -DAZ_TEST src/antizoom.c dist/app.res -o dist/AntiZoomTest.exe -ldwmapi -lshell32 -ladvapi32 -luser32 -lgdi32 -lgdiplus -lwinhttp -lbcrypt -lole32 -loleaut32 -loleacc -lcrypt32 -luuid
+ *   gcc -O2 -municode tests/meeting.c -o dist/meeting.exe -lgdi32 -lcrypt32
  *   dist\meeting.exe dist\AntiZoomTest.exe
  */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <tlhelp32.h>
+#include <wincrypt.h>
 #include <stdio.h>
 #include <wchar.h>
 
@@ -35,13 +36,36 @@
 #define OFF       (-7000)    /* окна Zoom за пределами экрана */
 
 enum { C_JOIN = WM_APP + 10, C_HOME_SHOW, C_WAITING, C_ADMIT, C_CONNECTED, C_SHARE, C_UNSHARE, C_LEAVE, C_TOPMOST,
-       C_PREVIEW, C_PREVIEW_CANCEL, C_PREVIEW_JOIN };
+       C_PREVIEW, C_PREVIEW_CANCEL, C_PREVIEW_JOIN, C_PREVIEW_HIDE, C_LEAVE_DIALOG, C_PASSCODE };
 #define PREVIEW_W 640
 #define PREVIEW_H 480
 
 /* ---------------- поддельный Zoom ---------------- */
 
-static HWND home, conf, toolbar, waiting, connecting, shareBar, frame, preview;
+static HWND home, conf, toolbar, waiting, connecting, shareBar, frame, preview, leaveDlg, pwWnd, pwEdit;
+static WNDPROC pwEditProc;
+static WCHAR passFile[MAX_PATH];
+
+/* Окно "Введите пароль конференции": поле пароля, Enter - отправить. Отправленное
+   записывается в файл, чтобы стенд проверил, что ввёл AntiZoom. Как DuiLib в Zoom,
+   окно передаёт набранные символы полю пароля. */
+static void pw_submit(void)
+{
+    WCHAR t[128];
+    GetWindowTextW(pwEdit, t, 128);
+    FILE *f = _wfopen(passFile, L"wb");
+    if (f) { fwrite(t, sizeof(WCHAR), wcslen(t), f); fclose(f); }
+}
+static LRESULT CALLBACK pw_edit_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_KEYDOWN && w == VK_RETURN) { pw_submit(); return 0; }
+    return CallWindowProcW(pwEditProc, h, m, w, l);
+}
+static LRESULT CALLBACK pw_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_CHAR || (m == WM_KEYDOWN && w == VK_RETURN)) return SendMessageW(pwEdit, m, w, l);
+    return DefWindowProcW(h, m, w, l);
+}
 static PROCESS_INFORMATION cpt;
 static WCHAR selfPath[MAX_PATH];
 
@@ -93,6 +117,28 @@ static LRESULT CALLBACK ctlproc(HWND h, UINT m, WPARAM w, LPARAM l)
         DestroyWindow(preview);
         PostQuitMessage(0);
         return 0;
+    case C_PREVIEW_HIDE:
+        /* предпросмотр скрыт, а процесс конференции жив - неясно, конец ли это */
+        ShowWindow(preview, SW_HIDE);
+        return 0;
+    case C_LEAVE_DIALOG:
+        /* "Покинуть конференцию?" - подтвердили через 0,3 с */
+        leaveDlg = mk(L"zLeaveWndClass", L"Zoom", WS_POPUP | WS_CAPTION, 0, 320, 160);
+        ShowWindow(leaveDlg, SW_SHOWNOACTIVATE);
+        SetTimer(h, 2, 300, NULL);
+        return 0;
+    case C_PASSCODE: {
+        WNDCLASSW pc = { .lpfnWndProc = pw_proc, .lpszClassName = L"zWaitingMeetingIDWndClass",
+                         .hInstance = GetModuleHandleW(NULL), .hbrBackground = GetStockObject(GRAY_BRUSH) };
+        RegisterClassW(&pc);
+        pwWnd = CreateWindowExW(WS_EX_TOOLWINDOW, pc.lpszClassName, L"Zoom", WS_POPUP | WS_CAPTION,
+                                OFF, OFF, 360, 240, NULL, NULL, pc.hInstance, NULL);
+        pwEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_PASSWORD | ES_AUTOHSCROLL,
+                                 20, 80, 300, 28, pwWnd, NULL, pc.hInstance, NULL);
+        pwEditProc = (WNDPROC)SetWindowLongPtrW(pwEdit, GWLP_WNDPROC, (LONG_PTR)pw_edit_proc);
+        ShowWindow(pwWnd, SW_SHOWNOACTIVATE);
+        return 0;
+    }
     case C_PREVIEW_JOIN:
         /* "Войти": предпросмотр скрыт, зал ожидания появится только через 4 с (дольше задержки) */
         ShowWindow(preview, SW_HIDE);
@@ -100,7 +146,15 @@ static LRESULT CALLBACK ctlproc(HWND h, UINT m, WPARAM w, LPARAM l)
         return 0;
     case WM_TIMER:
         KillTimer(h, w);
-        ShowWindow(waiting, SW_SHOWNOACTIVATE);
+        if (w == 2) {
+            /* выход подтверждён: окна конференции закрываются, процесс завершается */
+            DestroyWindow(leaveDlg);
+            DestroyWindow(conf);
+            DestroyWindow(toolbar);
+            PostQuitMessage(0);
+        } else {
+            ShowWindow(waiting, SW_SHOWNOACTIVATE);
+        }
         return 0;
     case C_ADMIT:
         /* впустили: процесс с залом ожидания закрывается, новый поднимается чуть позже */
@@ -155,6 +209,7 @@ static int run_fake(const WCHAR *exeName, const WCHAR *cmd)
     const WCHAR *role = !_wcsicmp(exeName, L"CptHost.exe") ? L"cpt" :
                         wcsstr(cmd, L"--action=join") ? L"join" :
                         wcsstr(cmd, L"--action=reconnect") ? L"conf" : L"main";
+    GetEnvironmentVariableW(L"FAKEZOOM_PASSFILE", passFile, MAX_PATH);
     WNDCLASSW wc = { .lpfnWndProc = ctlproc, .lpszClassName = L"FakeZoomCtl", .hInstance = GetModuleHandleW(NULL) };
     RegisterClassW(&wc);
     CreateWindowW(L"FakeZoomCtl", role, WS_POPUP, 0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
@@ -409,25 +464,24 @@ int wmain(int argc, WCHAR **argv)
     check(fake_alive() == 2, "Zoom работает, пока открыт предпросмотр");
     DestroyWindow(userWnd);
 
-    puts("0a. Предпросмотр закрыли и сразу открыли конференцию снова, потом закрыли совсем");
-    PostMessageW(join, C_PREVIEW_CANCEL, 0, 0);
+    puts("0a. Предпросмотр скрылся, Zoom показал главное окно, и тут же предпросмотр открыли снова");
+    PostMessageW(join, C_PREVIEW_HIDE, 0, 0);
     PostMessageW(main, C_HOME_SHOW, 0, 0);   /* Zoom показывает главное окно, когда конференция закрыта */
     Sleep(2500);
     HWND hm = find_fake(L"ZPPTEnhanceLoginMainWindowClassEx");
     check(hm && !IsWindowVisible(hm), "главное окно Zoom спрятано");
-    PostMessageW(main, C_JOIN, 0, 0);
-    Sleep(800);
-    join = ctl(L"join");
+    check(fake_alive() == 2, "Zoom не закрыт: процесс конференции жив, конец неясен");
     PostMessageW(join, C_PREVIEW, 0, 0);
     Sleep(1500);
     check(hm && !IsWindowVisible(hm), "главное окно Zoom не вылезло при повторном входе");
+
+    puts("0a2. Предпросмотр закрыли, не войдя: Zoom закрывается сразу");
+    ULONGLONG t0 = GetTickCount64();
     PostMessageW(join, C_PREVIEW_CANCEL, 0, 0);
-    int closed0 = 0;
-    for (int i = 0; i < 20 && !closed0; i++) {
-        Sleep(1000);
-        closed0 = WaitForSingleObject(zp.hProcess, 0) == WAIT_OBJECT_0;
-    }
-    check(closed0 && fake_alive() == 0, "Zoom закрыт после отмены предпросмотра");
+    WaitForSingleObject(zp.hProcess, 15000);
+    ULONGLONG took = GetTickCount64() - t0;
+    printf("  закрыт через %llu мс\n", took);
+    check(fake_alive() == 0 && took < 1500, "Zoom закрыт сразу после отмены предпросмотра (меньше 1,5 с)");
     CloseHandle(zp.hProcess); CloseHandle(zp.hThread);
 
     puts("0b. В предпросмотре нажали \"Войти\": зал ожидания появляется дольше задержки");
@@ -501,17 +555,85 @@ int wmain(int argc, WCHAR **argv)
     check(cw && (GetWindowLongPtrW(cw, GWL_EXSTYLE) & WS_EX_TOPMOST), "окно идущей конференции не тронуто");
     check(fake_alive() >= 2, "Zoom не закрыт после перезапуска AntiZoom");
 
-    puts("6. Вышли из конференции");
-    PostMessageW(conf, C_LEAVE, 0, 0);
-    Sleep(300);
-    PostMessageW(main, C_HOME_SHOW, 0, 0);
-    int closed = 0;
-    for (int i = 0; i < DELAY_SEC + 8 && !closed; i++) {
-        Sleep(1000);
-        closed = WaitForSingleObject(zp.hProcess, 0) == WAIT_OBJECT_0;
-    }
+    puts("6. Вышли из конференции кнопкой \"Покинуть\"");
+    t0 = GetTickCount64();
+    PostMessageW(conf, C_LEAVE_DIALOG, 0, 0);
+    int closed = WaitForSingleObject(zp.hProcess, (DELAY_SEC + 8) * 1000) == WAIT_OBJECT_0;
+    took = GetTickCount64() - t0 - 300;   /* 0,3 с окно подтверждения на экране */
+    printf("  закрыт через %llu мс после подтверждения\n", took);
     check(closed && fake_alive() == 0, "Zoom закрыт после конференции");
+    check(took < 1000, "Zoom закрыт сразу, без задержки (меньше 1 с)");
     check(GetPrivateProfileIntW(L"AntiZoom", L"Closed", 0, ini) == 1, "счётчик закрытий = 1");
+    CloseHandle(zp.hProcess); CloseHandle(zp.hThread);
+
+    puts("7. Пароль по расписанию");
+    {
+        static const WCHAR PASS[] = L"Тест 12-345";
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        int nowm = st.wHour * 60 + st.wMinute;
+        WCHAR enc[2048], val[2200];
+        DATA_BLOB in = { (DWORD)(wcslen(PASS) * sizeof(WCHAR)), (BYTE *)PASS }, out = { 0 };
+        DWORD el = ARRAYSIZE(enc);
+        CryptProtectData(&in, L"AntiZoom", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out);
+        CryptBinaryToStringW(out.pbData, out.cbData, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF, enc, &el);
+        LocalFree(out.pbData);
+        swprintf(passFile, MAX_PATH, L"%ls\\passcode.txt", data);
+        SetEnvironmentVariableW(L"FAKEZOOM_PASSFILE", passFile);
+        for (int round = 0; round < 2; round++) {
+            BOOL active = round == 1;
+            /* неактивное правило: через 2-3 часа; активное: идёт сейчас */
+            int from = active ? (nowm + 1440 - 60) % 1440 : (nowm + 120) % 1440;
+            int to = active ? (nowm + 60) % 1440 : (nowm + 180) % 1440;
+            swprintf(val, ARRAYSIZE(val), L"127,%d,%d,%ls", from, to, enc);
+            WritePrivateProfileStringW(L"Schedule", L"s1", val, ini);
+            DeleteFileW(passFile);
+            spawn(az, L"--quit", NULL);
+            WaitForSingleObject(azp.hProcess, 5000);
+            CloseHandle(azp.hProcess); CloseHandle(azp.hThread);
+            spawn(az, L"--tray", &azp);
+            Sleep(1500);
+            spawn(zoomExe, urlNoHome, &zp);
+            main = ctl(L"main");
+            Sleep(800);
+            PostMessageW(main, C_JOIN, 0, 0);
+            join = ctl(L"join");
+            Sleep(300);
+            PostMessageW(join, C_PASSCODE, 0, 0);
+            WCHAR got[128] = L"";
+            for (int i = 0; i < 30; i++) {
+                Sleep(200);
+                FILE *f = _wfopen(passFile, L"rb");
+                if (!f) continue;
+                size_t n = fread(got, sizeof(WCHAR), 127, f);
+                got[n] = 0;
+                fclose(f);
+                break;
+            }
+            if (active) check(!wcscmp(got, PASS), "пароль введён в окно Zoom и отправлен (Enter)");
+            else check(GetFileAttributesW(passFile) == INVALID_FILE_ATTRIBUTES, "вне расписания пароль не вводится");
+            kill_fakes();
+            CloseHandle(zp.hProcess); CloseHandle(zp.hThread);
+            Sleep(500);
+        }
+        /* пароль не лежит открытым текстом ни в журнале, ни в настройках */
+        int leaked = 0;
+        const WCHAR *files[2] = { logp, ini };
+        for (int k = 0; k < 2; k++) {
+            FILE *f = _wfopen(files[k], L"rb");
+            if (!f) continue;
+            static char raw[1 << 20];
+            size_t n = fread(raw, 1, sizeof raw - 4, f);
+            fclose(f);
+            raw[n] = raw[n + 1] = raw[n + 2] = 0;
+            char u8[64];
+            int ul = WideCharToMultiByte(CP_UTF8, 0, PASS, -1, u8, sizeof u8, NULL, NULL) - 1;
+            for (size_t i = 0; i + ul <= n && !leaked; i++) if (!memcmp(raw + i, u8, ul)) leaked = 1;
+            for (size_t i = 0; i + wcslen(PASS) * 2 <= n && !leaked; i++)
+                if (!memcmp(raw + i, PASS, wcslen(PASS) * 2)) leaked = 1;
+        }
+        check(!leaked, "пароль не записан открытым текстом в журнал и настройки");
+    }
 
     check(count_procs(NULL, L"Zoom.exe") >= realBefore, "настоящий Zoom не тронут");
 
