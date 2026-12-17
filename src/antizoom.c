@@ -24,6 +24,7 @@
 #include <tlhelp32.h>
 #include <dwmapi.h>
 #include <shlobj.h>
+#include <sddl.h>
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <gdiplus.h>
@@ -163,6 +164,10 @@ static const WCHAR *const MEETING_CLASSES[] = {
     /* окно предпросмотра "камера и микрофон" перед входом: подчиняется тем же правилам */
     L"VideoPreviewWndClass", NULL };
 #define PREVIEW_CLASS L"VideoPreviewWndClass"
+/* Предпросмотр и его панели не прячем назад: пользователь сам открыл ссылку на конференцию
+   и ждёт это окно - его только переносим на выбранный монитор и показываем поверх. */
+static const WCHAR *const PREVIEW_CLASSES[] = {
+    PREVIEW_CLASS, L"VideoPreviewFitPanelClass", L"VideoPreviewAudioWnd", NULL };
 #define PREVIEW_GRACE_MS 10000   /* после "Войти" в предпросмотре окно конференции появляется не сразу */
 /* Вспомогательные: пока видно хоть одно, конференция не считается оконченной. */
 static const WCHAR *const MEETING_AUX_CLASSES[] = {
@@ -186,6 +191,14 @@ static const WCHAR *const TASKBAR_CLASSES[] = {
 static const WCHAR *const SWITCHER_CLASSES[] = {
     L"MultitaskingViewFrame", L"XamlExplorerHostIslandWindow", L"TaskSwitcherWnd",
     L"ForegroundStaging", NULL };
+
+static BOOL is_preview(const WCHAR *cls) { return class_in(cls, PREVIEW_CLASSES); }
+
+static BOOL hwnd_is_preview(HWND h)
+{
+    WCHAR cls[128];
+    return GetClassNameW(h, cls, 128) && is_preview(cls);
+}
 
 static BOOL is_shell_window(HWND h, const WCHAR *cls)
 {
@@ -290,7 +303,7 @@ static void watch_meeting_windows(ULONGLONG now)
         HWND h = g_meet[i];
         if (!IsWindowVisible(h) || IsIconic(h)) continue;
         if (!g_meetSeen || now < g_placeUntil) place_on_monitor(h);
-        if (g_meetSeen || !should_suppress(TRUE)) continue;
+        if (g_meetSeen || !should_suppress(TRUE) || hwnd_is_preview(h)) continue;
         BOOL bad = IsZoomed(h) || (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST);
         if (!bad) {
             RECT r;
@@ -407,7 +420,8 @@ static BOOL CALLBACK arm_hidden(HWND h, LPARAM lp)
 {
     (void)lp;
     WCHAR cls[128];
-    if (!IsWindowVisible(h) && GetClassNameW(h, cls, 128) && class_in(cls, MEETING_CLASSES) && is_zoom_window(h))
+    if (!IsWindowVisible(h) && GetClassNameW(h, cls, 128) && class_in(cls, MEETING_CLASSES) && !is_preview(cls) &&
+        is_zoom_window(h))
         guard_add(h, TRUE);
     return TRUE;
 }
@@ -503,9 +517,21 @@ static BOOL CALLBACK find_aux(HWND h, LPARAM lp)
     return FALSE;
 }
 
-/* Главные окна, которые мы спрятали в конце конференции: вернуть, если она продолжилась. */
-static HWND g_hidHome[8];
-static int  g_nHidHome;
+/* Главные окна, которые мы спрятали в конце конференции: вернуть, если она продолжилась.
+   Возвращаем только те, что были открыты ещё до конференции: окно, которое Zoom сам
+   показал в её конце, не возвращаем - иначе при быстром перезаходе оно вылезает. */
+static HWND g_hidHome[8], g_homeOpen[8];
+static int  g_nHidHome, g_nHomeOpen;
+
+static BOOL CALLBACK note_home_open(HWND h, LPARAM lp)
+{
+    (void)lp;
+    WCHAR cls[128];
+    if (g_nHomeOpen < (int)ARRAYSIZE(g_homeOpen) && IsWindowVisible(h) && !IsIconic(h) &&
+        GetClassNameW(h, cls, 128) && class_in(cls, HOME_CLASSES) && is_zoom_window(h))
+        g_homeOpen[g_nHomeOpen++] = h;
+    return TRUE;
+}
 
 static void hide_home_window(HWND h)
 {
@@ -528,7 +554,9 @@ static void restore_home(void)
 {
     for (int i = 0; i < g_nHidHome; i++) {
         HWND h = g_hidHome[i];
-        if (!IsWindow(h) || IsWindowVisible(h)) continue;
+        BOOL wasOpen = FALSE;
+        for (int k = 0; k < g_nHomeOpen; k++) wasOpen |= g_homeOpen[k] == h;
+        if (!wasOpen || !IsWindow(h) || IsWindowVisible(h)) continue;
         ShowWindowAsync(h, SW_SHOWNA);
         push_back(h);
     }
@@ -541,6 +569,7 @@ static void meeting_over(void)
     g_endSince = 0;
     g_nMeet = 0;
     g_nHidHome = 0;
+    g_nHomeOpen = 0;
     g_realMeet = FALSE;
 }
 
@@ -587,6 +616,10 @@ static void note_meeting_window(HWND h)
     if (g_nMeet < (int)ARRAYSIZE(g_meet)) g_meet[g_nMeet++] = h;
     WCHAR cls[128] = L"";
     GetClassNameW(h, cls, 128);
+    if (!g_inMeeting) {
+        g_nHomeOpen = 0;
+        EnumWindows(note_home_open, 0);
+    }
     BOOL wasReal = g_realMeet;
     if (_wcsicmp(cls, PREVIEW_CLASS)) g_realMeet = TRUE;
     if (g_startup) {
@@ -599,6 +632,8 @@ static void note_meeting_window(HWND h)
         g_meetSeen = g_engaged;
         g_placeUntil = GetTickCount64() + 5000;
         place_on_monitor(h);
+        if (is_preview(cls) && !g_paused)
+            SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         if (!g_inMeeting || (g_realMeet && !wasReal))
             logf_(g_realMeet ? L"конференция началась" : L"предпросмотр перед входом в конференцию");
     }
@@ -627,7 +662,10 @@ static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LO
     if (ev == EVENT_SYSTEM_FOREGROUND) {
         if (is_zoom_window(h)) {
             BOOL meeting = class_in(cls, MEETING_CLASSES);
-            if (should_suppress(meeting)) {
+            if (is_preview(cls)) {
+                /* пользователь смотрит на предпросмотр - дальше Zoom ему не мешает */
+                if (!g_paused) g_engaged = TRUE;
+            } else if (should_suppress(meeting)) {
                 logf_(L"Zoom пытался забрать фокус [%ls] -> возвращаю", cls);
                 count_block();
                 guard_add(h, FALSE);
@@ -669,6 +707,7 @@ static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LO
                   (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_APPWINDOW);
 
     if (ev == EVENT_OBJECT_CREATE) {
+        if (is_preview(cls)) return;
         if (meeting && !g_paused && !g_engaged) guard_add(h, TRUE);
         else if (class_in(cls, HOME_CLASSES) && should_suppress(FALSE)) guard_add(h, FALSE);
         return;
@@ -677,6 +716,7 @@ static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LO
     if (!IsWindowVisible(h)) return;
     logf_(L"окно Zoom показано [%ls]", cls);
     if (meeting) note_meeting_window(h);
+    if (is_preview(cls)) return;
     if (g_endSince && !g_paused && g_cfg.closeAfter && class_in(cls, HOME_CLASSES)) {
         hide_home_window(h);
         return;
@@ -703,7 +743,8 @@ static void on_tick(void)
     ULONGLONG now = GetTickCount64();
     /* Zoom может стать активным раньше, чем придёт событие (его поток занят) - проверяем сами */
     HWND fg = GetForegroundWindow();
-    if ((g_nGuards || now < g_watchUntil) && fg && should_suppress(FALSE) && is_zoom_window(fg)) {
+    if ((g_nGuards || now < g_watchUntil) && fg && should_suppress(FALSE) && !hwnd_is_preview(fg) &&
+        is_zoom_window(fg)) {
         g_stuck++;
         count_block();
         give_focus_back();
@@ -873,8 +914,8 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SHOW_UI:
         ui_show(TRUE);
         return 0;
-    case WM_JOIN_DONE:
-        join_done((DWORD)wp);
+    case WM_ELEVATE_DONE:
+        if (admin_restart_done((DWORD)wp)) { DestroyWindow(h); return 0; }
         ui_refresh();
         return 0;
     case WM_CLOSE:
@@ -906,14 +947,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
     (void)prev; (void)show;
     if (wcsstr(cmd, L"--install"))   { autostart_set(TRUE);  return 0; }
-    {
-        /* копия с правами администратора: записать микрофон и камеру при входе */
-        const WCHAR *jp = wcsstr(cmd, L"--join-policy");
-        int mic, cam;
-        if (jp) return swscanf(jp + 13, L"%d %d", &mic, &cam) == 2 ? join_policy_write(mic != 0, cam != 0) : 87;
-    }
     if (wcsstr(cmd, L"--uninstall")) {
         autostart_set(FALSE);
+        store_init();
+        store_save_int(L"AlwaysAdmin", 0);
+        task_remove();   /* удалится, если хватит прав */
         HWND w = FindWindowW(AZ_NAME L"Wnd", NULL);
         if (w) PostMessageW(w, WM_CLOSE, 0, 0);
         return 0;
@@ -923,10 +961,29 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         if (w) PostMessageW(w, WM_CLOSE, 0, 0);
         return 0;
     }
-    BOOL updated = wcsstr(cmd, L"--updated") != NULL;
+    BOOL updated = wcsstr(cmd, L"--updated") != NULL, elevate = wcsstr(cmd, L"--elevate") != NULL;
+    g_elevated = process_elevated();
+    store_init();
+    g_alwaysAdmin = store_get_int(L"AlwaysAdmin", 0) != 0;
+    if (!g_elevated && g_alwaysAdmin && !updated) {
+        /* "всегда от администратора": работу делает копия из задачи Планировщика */
+        HWND w = FindWindowW(AZ_NAME L"Wnd", NULL);
+        if (!w && task_run())
+            for (int i = 0; i < 100 && !w; i++) { Sleep(100); w = FindWindowW(AZ_NAME L"Wnd", NULL); }
+        if (w) {
+            if (!wcsstr(cmd, L"--tray")) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(w, &pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(w, WM_SHOW_UI, 0, 0);
+            }
+            return 0;
+        }
+        /* задача не запустилась - работаем без прав, как раньше */
+    }
     HANDLE mutex = CreateMutexW(NULL, FALSE, L"Local\\" AZ_NAME L".SingleInstance");
-    /* после обновления ждём, пока выйдет прежняя версия */
-    DWORD got = WaitForSingleObject(mutex, updated ? 15000 : 0);
+    /* после обновления или перезапуска от администратора ждём, пока выйдет прежняя копия */
+    DWORD got = mutex ? WaitForSingleObject(mutex, updated || elevate ? 15000 : 0) : WAIT_FAILED;
     if (got != WAIT_OBJECT_0 && got != WAIT_ABANDONED) {
         HWND w = FindWindowW(AZ_NAME L"Wnd", NULL);
         if (w && !wcsstr(cmd, L"--tray")) {
@@ -939,7 +996,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    store_init();
     g_paused = !store_get_int(L"Protect", 1);
     {
         WCHAR old[MAX_PATH + 8];
@@ -954,6 +1010,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
                              0, 0, 0, 0, NULL, NULL, inst, NULL);
     if (!g_main) return 1;
     g_taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    if (g_elevated) {
+        /* от администратора: пропускаем сообщения от обычных процессов - трей, Проводник,
+           второй запуск AntiZoom (показать окно, --quit) */
+        const UINT allow[] = { WM_TRAY, WM_SHOW_UI, WM_CLOSE, g_taskbarMsg };
+        for (int i = 0; i < (int)ARRAYSIZE(allow); i++) ChangeWindowMessageFilterEx(g_main, allow[i], MSGFLT_ALLOW, NULL);
+        if (wcsstr(cmd, L"--always-admin")) admin_always_on();
+        else if (g_alwaysAdmin) {
+            /* путь к exe мог поменяться (обновление, перенос) - обновляем задачу */
+            HANDLE t = CreateThread(NULL, 0, task_refresh_thread, NULL, 0, NULL);
+            if (t) CloseHandle(t);
+        }
+    }
 
     HANDLE ready = CreateEventW(NULL, TRUE, FALSE, NULL);
     g_worker = CreateThread(NULL, 0, style_worker, ready, 0, &g_workerId);
@@ -984,7 +1052,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     if (updated && autostart_get()) autostart_set(TRUE);
 
     tray_add();
-    logf_(L"AntiZoom " WIDEN(APP_VERSION) L" запущен");
+    logf_(L"AntiZoom " WIDEN(APP_VERSION) L" запущен%ls", g_elevated ? L" от администратора" : L"");
     if (!wcsstr(cmd, L"--tray")) ui_show(TRUE);
     if (g_cfg.checkUpdates) update_check(TRUE);
     SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);

@@ -9,8 +9,9 @@
  *   CptHost.exe                       - демонстрация экрана: рамка вокруг экрана, а в процессе
  *                                       конференции окно конференции скрыто, видна только панель.
  * Проверяется, что окно предпросмотра подчиняется правилам (переносится на выбранный монитор
- * без смены размера, не остаётся поверх всех, после отмены Zoom закрывается, а после "Войти"
- * не закрывается, пока появляется зал ожидания), что AntiZoom не закрывает Zoom, пока конференция идёт (подключение дольше
+ * без смены размера и оказывается поверх окон, а не прячется за ними; после отмены Zoom
+ * закрывается, а после "Войти" не закрывается, пока появляется зал ожидания), что главное
+ * окно Zoom не вылезает, если закрыть предпросмотр и сразу открыть конференцию снова, что AntiZoom не закрывает Zoom, пока конференция идёт (подключение дольше
  * задержки закрытия, демонстрация экрана), возвращает спрятанное главное окно и закрывает
  * Zoom, когда конференция действительно окончена.
  *
@@ -84,9 +85,8 @@ static LRESULT CALLBACK ctlproc(HWND h, UINT m, WPARAM w, LPARAM l)
         ShowWindow(waiting, SW_SHOWNOACTIVATE);
         return 0;
     case C_PREVIEW:
-        /* предпросмотр перед входом; Zoom держит его поверх всех */
+        /* предпросмотр перед входом: показан без активации, в глубине окон (создан давно) */
         ShowWindow(preview, SW_SHOWNOACTIVATE);
-        SetWindowPos(preview, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return 0;
     case C_PREVIEW_CANCEL:
         /* закрыли предпросмотр, не войдя: процесс конференции завершается */
@@ -164,7 +164,8 @@ static int run_fake(const WCHAR *exeName, const WCHAR *cmd)
 
     if (!wcscmp(role, L"main")) {
         home = mk(L"ZPPTEnhanceLoginMainWindowClassEx", L"Zoom Workplace", WS_OVERLAPPEDWINDOW, 0, 900, 600);
-        ShowWindow(home, SW_SHOWNOACTIVATE);
+        /* запущенный по ссылке Zoom главное окно не показывает */
+        if (!wcsstr(cmd, L"--nohome")) ShowWindow(home, SW_SHOWNOACTIVATE);
     } else if (!wcscmp(role, L"join")) {
         conf = mk(L"ConfMultiTabContentWndClass", L"Zoom Meeting", WS_OVERLAPPEDWINDOW, 0, 1280, 720);
         waiting = mk(L"zWaitingRoomWndClass", L"Zoom Meeting", WS_OVERLAPPEDWINDOW, 0, 700, 500);
@@ -298,6 +299,14 @@ static Mons monitors(void)
     return l;
 }
 
+/* a выше b в порядке окон */
+static int above(HWND a, HWND b)
+{
+    for (HWND h = GetWindow(a, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT))
+        if (h == b) return 1;
+    return 0;
+}
+
 static void print_log(const WCHAR *path)
 {
     FILE *f = _wfopen(path, L"rb");
@@ -366,10 +375,12 @@ int wmain(int argc, WCHAR **argv)
     WritePrivateProfileStringW(L"AntiZoom", L"Monitor", mon, ini);
     SetEnvironmentVariableW(L"FAKEZOOM_INVISIBLE", L"1");
 
+    WCHAR urlNoHome[256];
+    swprintf(urlNoHome, 256, L"%ls --nohome", url);
     spawn(az, L"--tray", &azp);
     Sleep(1500);
     if (WaitForSingleObject(azp.hProcess, 0) == WAIT_OBJECT_0) { puts("AntiZoomTest не запустился"); return 3; }
-    spawn(zoomExe, url, &zp);
+    spawn(zoomExe, urlNoHome, &zp);
     HWND main = ctl(L"main");
     if (!main) { puts("поддельный Zoom не запустился"); kill_fakes(); TerminateProcess(azp.hProcess, 0); return 3; }
     Sleep(1000);
@@ -377,6 +388,14 @@ int wmain(int argc, WCHAR **argv)
     puts("0. Окно предпросмотра (камера и микрофон) перед входом");
     PostMessageW(main, C_JOIN, 0, 0);
     HWND join = ctl(L"join");
+    /* окно пользователя (невидимое, за пределами экрана) поверх всех обычных окон */
+    WNDCLASSW rc = { .lpfnWndProc = DefWindowProcW, .lpszClassName = L"AzTestUserWnd", .hInstance = GetModuleHandleW(NULL) };
+    RegisterClassW(&rc);
+    HWND userWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"AzTestUserWnd",
+                                   L"", WS_POPUP, OFF, OFF, 300, 200, NULL, NULL, rc.hInstance, NULL);
+    SetLayeredWindowAttributes(userWnd, 0, 0, LWA_ALPHA);
+    ShowWindow(userWnd, SW_SHOWNOACTIVATE);
+    SetWindowPos(userWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     PostMessageW(join, C_PREVIEW, 0, 0);
     Sleep(1500);
     HWND pv = find_fake(L"VideoPreviewWndClass");
@@ -385,10 +404,23 @@ int wmain(int argc, WCHAR **argv)
     if (target) check(pv && MonitorFromWindow(pv, MONITOR_DEFAULTTONULL) == target, "предпросмотр перенесён на выбранный монитор");
     else puts("  [SKIP] один монитор: перенос на другой монитор не проверить");
     check(pv && pr.right - pr.left == PREVIEW_W && pr.bottom - pr.top == PREVIEW_H, "размер предпросмотра не изменён");
-    check(pv && !(GetWindowLongPtrW(pv, GWL_EXSTYLE) & WS_EX_TOPMOST), "предпросмотр не остался поверх всех");
+    check(pv && above(pv, userWnd), "предпросмотр поверх окон, а не спрятан за ними");
+    check(pv && !(GetWindowLongPtrW(pv, GWL_EXSTYLE) & WS_EX_NOACTIVATE), "предпросмотр можно активировать");
     check(fake_alive() == 2, "Zoom работает, пока открыт предпросмотр");
+    DestroyWindow(userWnd);
 
-    puts("0a. Предпросмотр закрыли, не войдя");
+    puts("0a. Предпросмотр закрыли и сразу открыли конференцию снова, потом закрыли совсем");
+    PostMessageW(join, C_PREVIEW_CANCEL, 0, 0);
+    PostMessageW(main, C_HOME_SHOW, 0, 0);   /* Zoom показывает главное окно, когда конференция закрыта */
+    Sleep(2500);
+    HWND hm = find_fake(L"ZPPTEnhanceLoginMainWindowClassEx");
+    check(hm && !IsWindowVisible(hm), "главное окно Zoom спрятано");
+    PostMessageW(main, C_JOIN, 0, 0);
+    Sleep(800);
+    join = ctl(L"join");
+    PostMessageW(join, C_PREVIEW, 0, 0);
+    Sleep(1500);
+    check(hm && !IsWindowVisible(hm), "главное окно Zoom не вылезло при повторном входе");
     PostMessageW(join, C_PREVIEW_CANCEL, 0, 0);
     int closed0 = 0;
     for (int i = 0; i < 20 && !closed0; i++) {
@@ -399,7 +431,7 @@ int wmain(int argc, WCHAR **argv)
     CloseHandle(zp.hProcess); CloseHandle(zp.hThread);
 
     puts("0b. В предпросмотре нажали \"Войти\": зал ожидания появляется дольше задержки");
-    spawn(zoomExe, url, &zp);
+    spawn(zoomExe, urlNoHome, &zp);
     main = ctl(L"main");
     Sleep(1000);
     PostMessageW(main, C_JOIN, 0, 0);

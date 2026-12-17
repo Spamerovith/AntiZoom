@@ -143,7 +143,11 @@ static void store_init(void)
     if (!n || n >= MAX_PATH - 32) {
         if (SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, g_dataDir) != S_OK)
             GetTempPathW(MAX_PATH - 32, g_dataDir);
+#ifdef AZ_TEST
+        wcscat(g_dataDir, L"\\AntiZoomTest");   /* тестовая сборка не трогает настоящие данные */
+#else
         wcscat(g_dataDir, L"\\AntiZoom");
+#endif
     }
     CreateDirectoryW(g_dataDir, NULL);
     swprintf(g_iniPath, MAX_PATH, L"%ls\\settings.ini", g_dataDir);

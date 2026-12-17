@@ -19,14 +19,14 @@
 #define UI_PAD      20
 #define UI_ROW      52
 #define UI_RADIUS   16
-#define JOIN_H     142
+#define JOIN_H     158
 #define CHART_H    210
 #define CHART_WEEKS 26
 #define LEFT_DP    (140 + JOIN_H + 16 + CHART_H + 16 + 36)
 #define RIGHT_DP   (20 + (UI_ROW * 2 + 92) + 16 + 96 + 16 + UI_ROW * 2)
 
 /* порядок - порядок обхода клавишей Tab */
-enum { H_NONE = -1, H_MIC, H_CAM, H_TAB0, H_TAB1, H_TAB2, H_RESET_NUM, H_RESET_ALL,
+enum { H_NONE = -1, H_MIC, H_CAM, H_ADMIN, H_ALWAYS, H_TAB0, H_TAB1, H_TAB2, H_RESET_NUM, H_RESET_ALL,
        H_INSTALL, H_PROTECT, H_CLOSE, H_DELAY0, H_DELAY1, H_DELAY2, H_DELAY3,
        H_MON0, H_MON1, H_MON2, H_MON3, H_MON4, H_MON5,
        H_AUTOSTART, H_UPDATES, H_CHECK, H_LOG, H_COUNT };
@@ -184,10 +184,10 @@ static GpPen *icon_pen(ARGB color, float width)
 }
 
 /* Значки 24x24 dp в духе панели Zoom: контур, выключенное перечёркнуто красным. */
-static void draw_icon(GpGraphics *g, BOOL camera, BOOL on, ARGB bg, float cx, float ty)
+static void draw_icon(GpGraphics *g, BOOL camera, BOOL on, BOOL enabled, ARGB bg, float cx, float ty)
 {
     float u = pxf(1);
-    GpPen *pen = icon_pen(C_TEXT, 1.7f * u);
+    GpPen *pen = icon_pen(enabled ? C_TEXT : C_OFF, 1.7f * u);
     if (!camera) {
         GpPath *p = rr_path(cx - 4.5f * u, ty + 1 * u, 9 * u, 13 * u, 4.5f * u);
         GdipDrawPath(g, pen, p);
@@ -205,11 +205,40 @@ static void draw_icon(GpGraphics *g, BOOL camera, BOOL on, ARGB bg, float cx, fl
     }
     GdipDeletePen(pen);
     if (!on) {
-        GpPen *gap = icon_pen(bg, 4.6f * u), *red = icon_pen(C_RED, 1.9f * u);
+        GpPen *gap = icon_pen(bg, 4.6f * u), *red = icon_pen(enabled ? C_RED : mix(C_RED, bg, .45f), 1.9f * u);
         GdipDrawLine(g, gap, cx - 10 * u, ty + 1 * u, cx + 10 * u, ty + 23 * u);
         GdipDrawLine(g, red, cx - 10 * u, ty + 1 * u, cx + 10 * u, ty + 23 * u);
         GdipDeletePen(gap);
         GdipDeletePen(red);
+    }
+}
+
+/* Галочка 18 dp с подписью; вся строка нажимается. */
+static void draw_check(GpGraphics *g, HDC dc, int id, BOOL on, const WCHAR *label, int x, int y, int r)
+{
+    RECT row = { x, y, r, y + px(32) };
+    g_hit[id] = row;
+    float bx = (float)x + px(6), by = (float)y + px(7), sz = pxf(18);
+    if (g) {
+        if (g_hot == id || g_down == id)
+            round_rect(g, C_HOVER, (float)x, (float)y, (float)(r - x), (float)px(32), (float)px(10));
+        if (on) {
+            round_rect(g, C_ACCENT, bx, by, sz, sz, pxf(5));
+            GpPen *pen = icon_pen(C_TEXT, pxf(2));
+            GpPointF tick[3] = { { bx + pxf(4.5f), by + pxf(9.5f) }, { bx + pxf(7.8f), by + pxf(12.8f) },
+                                 { bx + pxf(13.5f), by + pxf(5.5f) } };
+            GdipDrawLines(g, pen, tick, 3);
+            GdipDeletePen(pen);
+        } else {
+            GpPen *pen = icon_pen(C_OFF, pxf(1.6f));
+            GpPath *p = rr_path(bx, by, sz, sz, pxf(5));
+            GdipDrawPath(g, pen, p);
+            GdipDeletePath(p);
+            GdipDeletePen(pen);
+        }
+        if (g_focus == id) focus_ring(g, row, 10);
+    } else {
+        text(dc, g_fSmall, C_TEXT, label, (RECT){ x + px(32), y, r - px(6), y + px(32) }, DT_VCENTER | DT_END_ELLIPSIS);
     }
 }
 
@@ -223,22 +252,44 @@ static int draw_join(GpGraphics *g, HDC dc, int L, int R, int y)
         BOOL on = k ? g_joinCam : g_joinMic;
         int bx = L + px(16) + k * (bw + px(8));
         RECT b = { bx, y + px(44), bx + bw, y + px(108) };
-        g_hit[id] = b;
-        ARGB bg = press_color(id, C_CANVAS);
+        /* без прав администратора Zoom эти настройки не примет - кнопки неактивны */
+        if (g_elevated) g_hit[id] = b;
+        ARGB bg = g_elevated ? press_color(id, C_CANVAS) : C_CANVAS;
         if (g) {
             round_rect(g, bg, (float)b.left, (float)b.top, (float)bw, (float)(b.bottom - b.top), (float)px(12));
-            draw_icon(g, k, on, bg, (b.left + b.right) / 2.f, b.top + pxf(9));
+            draw_icon(g, k, on, g_elevated, bg, (b.left + b.right) / 2.f, b.top + pxf(9));
             if (g_focus == id) focus_ring(g, b, 12);
         } else {
             const WCHAR *label = k ? (on ? L"Камера включена" : L"Камера выключена")
                                    : (on ? L"Микрофон включён" : L"Микрофон выключен");
-            text(dc, g_fSmall, on ? C_TEXT : C_MUTED, label, (RECT){ b.left, b.top + px(38), b.right, b.top + px(58) }, DT_CENTER | DT_VCENTER);
+            text(dc, g_fSmall, on && g_elevated ? C_TEXT : C_MUTED, label, (RECT){ b.left, b.top + px(38), b.right, b.top + px(58) }, DT_CENTER | DT_VCENTER);
         }
     }
-    if (dc) {
+
+    int ry = y + px(116);
+    if (!g_elevated) {
+        /* кнопка перезапуска от администратора и галочка "Всегда" */
+        int bw2 = (R - L - px(32)) * 3 / 5;
+        RECT b = { L + px(16), ry, L + px(16) + bw2, ry + px(32) };
+        g_hit[H_ADMIN] = b;
+        if (g) {
+            ARGB c = g_elevating ? C_HOVER : g_down == H_ADMIN ? mix(C_ACCENT, C_CANVAS, .25f)
+                   : g_hot == H_ADMIN ? mix(C_ACCENT, C_TEXT, .12f) : C_ACCENT;
+            round_rect(g, c, (float)b.left, (float)b.top, (float)bw2, (float)px(32), (float)px(16));
+            if (g_focus == H_ADMIN) focus_ring(g, b, 15);
+        } else {
+            text(dc, g_fSmall, C_TEXT, g_elevating ? L"Жду разрешения…" : L"Запустить от администратора", b, DT_CENTER | DT_VCENTER);
+        }
+        draw_check(g, dc, H_ALWAYS, g_adminTick, L"Всегда", b.right + px(8), ry, R - px(10));
+    } else if (!g_alwaysAdmin) {
+        draw_check(g, dc, H_ALWAYS, FALSE, L"Всегда запускать от администратора", L + px(10), ry, R - px(10));
+    } else if (dc) {
         const WCHAR *note = g_joinMsg[0] ? g_joinMsg : L"Так их сразу покажет окно перед входом";
-        text(dc, g_fSmall, C_MUTED, note, (RECT){ L + px(16), y + px(112), R - px(16), y + px(132) }, DT_VCENTER | DT_END_ELLIPSIS);
+        text(dc, g_fSmall, C_MUTED, note, (RECT){ L + px(16), ry, R - px(16), ry + px(32) }, DT_VCENTER | DT_END_ELLIPSIS);
     }
+    /* ошибки и ожидание - справа от заголовка, пока строка внизу занята */
+    if (dc && g_joinMsg[0] && !(g_elevated && g_alwaysAdmin))
+        text(dc, g_fSmall, C_MUTED, g_joinMsg, (RECT){ L + px(180), y + px(8), R - px(16), y + px(40) }, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
     return y + px(JOIN_H);
 }
 
@@ -688,6 +739,11 @@ static void activate_item(int id)
     switch (id) {
     case H_MIC: join_toggle(FALSE); break;
     case H_CAM: join_toggle(TRUE); break;
+    case H_ADMIN: admin_restart(); break;
+    case H_ALWAYS:
+        if (g_elevated) admin_always_on();   /* права уже есть - задачу заводим сразу */
+        else g_adminTick = !g_adminTick;
+        break;
     case H_TAB0: case H_TAB1: case H_TAB2:
         g_chartMode = id - H_TAB0;
         g_chartHover = -1;
