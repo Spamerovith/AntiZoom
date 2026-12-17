@@ -59,6 +59,7 @@ static BOOL  g_inMeeting, g_paused, g_engaged, g_shellFg, g_timerOn;
 static BOOL      g_switcherIntent, g_meetSeen;   /* seen: пользователь уже заходил в эту конференцию */
 static ULONGLONG g_placeUntil;
 static BOOL      g_startup;   /* идёт первичный осмотр окон при запуске */
+static BOOL      g_realMeet;  /* было окно самой конференции, а не только предпросмотр */
 static ULONGLONG g_watchUntil;
 static int       g_stuck;
 static ULONGLONG g_endSince, g_intentZoom, g_intentLaunch;
@@ -102,6 +103,8 @@ static void logf_(const WCHAR *fmt, ...)
 }
 
 #include "update.c"
+static HWND g_ui;
+#include "joinprefs.c"
 #include "ui.c"
 
 static BOOL pid_path(DWORD pid, WCHAR *out)
@@ -156,7 +159,11 @@ static BOOL class_in(const WCHAR *cls, const WCHAR *const *list)
 /* Основные окна конференции: их появление означает, что конференция идёт. */
 static const WCHAR *const MEETING_CLASSES[] = {
     L"ConfMultiTabContentWndClass", L"ZPContentViewWndClass",
-    L"zWaitingRoomWndClass", L"ZPMeetingOnHoldWndClass", NULL };
+    L"zWaitingRoomWndClass", L"ZPMeetingOnHoldWndClass",
+    /* окно предпросмотра "камера и микрофон" перед входом: подчиняется тем же правилам */
+    L"VideoPreviewWndClass", NULL };
+#define PREVIEW_CLASS L"VideoPreviewWndClass"
+#define PREVIEW_GRACE_MS 10000   /* после "Войти" в предпросмотре окно конференции появляется не сразу */
 /* Вспомогательные: пока видно хоть одно, конференция не считается оконченной. */
 static const WCHAR *const MEETING_AUX_CLASSES[] = {
     L"ZPFloatVideoWndClass", L"ConfMultiTabFloatWndClass", L"ZPToolBarParentWnd", L"ZPToolBarParentWndClass", L"VideoFrameWndClass",
@@ -256,6 +263,15 @@ static void place_on_monitor(HWND h)
     if (zoomed) ShowWindowAsync(h, SW_SHOWNOACTIVATE);
     int ww = mi.rcWork.right - mi.rcWork.left, wh = mi.rcWork.bottom - mi.rcWork.top;
     int w = ww * 3 / 4, hh = wh * 3 / 4;
+    WCHAR cls[128] = L"";
+    GetClassNameW(h, cls, 128);
+    if (!_wcsicmp(cls, PREVIEW_CLASS) || !(GetWindowLongPtrW(h, GWL_STYLE) & WS_THICKFRAME)) {
+        /* окно постоянного размера (предпросмотр): только переносим */
+        RECT r;
+        GetWindowRect(h, &r);
+        w = min(r.right - r.left, ww);
+        hh = min(r.bottom - r.top, wh);
+    }
     SetWindowPos(h, NULL, mi.rcWork.left + (ww - w) / 2, mi.rcWork.top + (wh - hh) / 2, w, hh,
                  SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS);
     /* пользователь сам вошёл в конференцию и ждёт её развёрнутой */
@@ -425,7 +441,7 @@ static void kill_zoom(void)
         if (p) { TerminateProcess(p, 0); CloseHandle(p); }
     }
     logf_(L"конференция окончена -> Zoom закрыт (процессов: %d)", n);
-    if (n) { store_save_int(L"Closed", ++g_cfg.closed); ui_refresh(); }
+    if (n) { store_save_int(L"Closed", ++g_cfg.closed); hist_add(TRUE); ui_refresh(); }
     meeting_over();
     g_engaged = FALSE;
     give_focus_back();
@@ -525,6 +541,7 @@ static void meeting_over(void)
     g_endSince = 0;
     g_nMeet = 0;
     g_nHidHome = 0;
+    g_realMeet = FALSE;
 }
 
 static void check_meeting(void)
@@ -556,7 +573,8 @@ static void check_meeting(void)
         g_endSince = now;
         logf_(L"окна конференции исчезли");
         if (!g_paused && g_cfg.closeAfter) EnumWindows(hide_home, 0);
-    } else if (now - g_endSince >= (ULONGLONG)g_cfg.delaySec * 1000 && !g_paused) {
+    } else if (now - g_endSince >= max((ULONGLONG)g_cfg.delaySec * 1000, g_realMeet ? 0 : PREVIEW_GRACE_MS) &&
+               !g_paused) {
         if (g_cfg.closeAfter) kill_zoom();
         else meeting_over();
     }
@@ -567,6 +585,10 @@ static void note_meeting_window(HWND h)
     for (int i = 0; i < g_nMeet; i++)
         if (g_meet[i] == h) return;
     if (g_nMeet < (int)ARRAYSIZE(g_meet)) g_meet[g_nMeet++] = h;
+    WCHAR cls[128] = L"";
+    GetClassNameW(h, cls, 128);
+    BOOL wasReal = g_realMeet;
+    if (_wcsicmp(cls, PREVIEW_CLASS)) g_realMeet = TRUE;
     if (g_startup) {
         /* конференция шла до запуска AntiZoom (перезапуск, обновление): пользователь
            в ней уже был - не трогаем ни размер окна, ни монитор */
@@ -577,7 +599,8 @@ static void note_meeting_window(HWND h)
         g_meetSeen = g_engaged;
         g_placeUntil = GetTickCount64() + 5000;
         place_on_monitor(h);
-        if (!g_inMeeting) logf_(L"конференция началась");
+        if (!g_inMeeting || (g_realMeet && !wasReal))
+            logf_(g_realMeet ? L"конференция началась" : L"предпросмотр перед входом в конференцию");
     }
     g_inMeeting = TRUE;
     if (g_endSince) restore_home();
@@ -850,6 +873,10 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SHOW_UI:
         ui_show(TRUE);
         return 0;
+    case WM_JOIN_DONE:
+        join_done((DWORD)wp);
+        ui_refresh();
+        return 0;
     case WM_CLOSE:
         DestroyWindow(h);
         return 0;
@@ -879,6 +906,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
     (void)prev; (void)show;
     if (wcsstr(cmd, L"--install"))   { autostart_set(TRUE);  return 0; }
+    {
+        /* копия с правами администратора: записать микрофон и камеру при входе */
+        const WCHAR *jp = wcsstr(cmd, L"--join-policy");
+        int mic, cam;
+        if (jp) return swscanf(jp + 13, L"%d %d", &mic, &cam) == 2 ? join_policy_write(mic != 0, cam != 0) : 87;
+    }
     if (wcsstr(cmd, L"--uninstall")) {
         autostart_set(FALSE);
         HWND w = FindWindowW(AZ_NAME L"Wnd", NULL);

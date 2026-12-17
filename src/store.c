@@ -15,6 +15,114 @@ static WCHAR g_dataDir[MAX_PATH], g_iniPath[MAX_PATH], g_logPath[MAX_PATH];
 
 static void ui_refresh(void);
 
+/*
+ * История по дням для графика: раздел [History] в settings.ini, строки вида
+ * 2026-12-17=3,1 (сколько раз отбили Zoom и сколько раз закрыли в этот день).
+ * В памяти - последние HIST_DAYS дней, g_hist[HIST_DAYS - 1] - сегодня.
+ */
+#define HIST_DAYS 371           /* 53 недели */
+#define HIST_KEEP 800           /* сколько дней хранить в файле */
+
+static struct { int blocked, closed; } g_hist[HIST_DAYS];
+static int  g_histDay;          /* номер сегодняшнего дня, к которому привязан g_hist */
+static long g_histBefore;       /* сколько раз отбили Zoom до начала g_hist: для графика "итого" */
+
+static int day_number(const SYSTEMTIME *t)
+{
+    FILETIME ft;
+    SYSTEMTIME d = { .wYear = t->wYear, .wMonth = t->wMonth, .wDay = t->wDay };
+    SystemTimeToFileTime(&d, &ft);
+    return (int)((((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 864000000000ULL);
+}
+
+static void day_date(int day, SYSTEMTIME *out)
+{
+    ULONGLONG v = (ULONGLONG)day * 864000000000ULL;
+    FILETIME ft = { (DWORD)v, (DWORD)(v >> 32) };
+    FileTimeToSystemTime(&ft, out);
+}
+
+static int today_number(void)
+{
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    return day_number(&t);
+}
+
+static void hist_load(void)
+{
+    static WCHAR buf[32768];
+    memset(g_hist, 0, sizeof g_hist);
+    g_histBefore = 0;
+    g_histDay = today_number();
+    DWORD n = GetPrivateProfileSectionW(L"History", buf, ARRAYSIZE(buf), g_iniPath);
+    int lines = 0, old = 0;
+    for (WCHAR *l = buf; n && *l; l += wcslen(l) + 1) {
+        SYSTEMTIME t = { 0 };
+        int y, m, d, b = 0, c = 0;
+        if (swscanf(l, L"%d-%d-%d=%d,%d", &y, &m, &d, &b, &c) < 4) continue;
+        t.wYear = (WORD)y; t.wMonth = (WORD)m; t.wDay = (WORD)d;
+        int i = day_number(&t) - (g_histDay - (HIST_DAYS - 1));
+        lines++;
+        if (g_histDay - day_number(&t) > HIST_KEEP) old++;
+        if (i >= HIST_DAYS) continue;
+        if (i < 0) { g_histBefore += b; continue; }
+        g_hist[i].blocked += b;
+        g_hist[i].closed += c;
+    }
+    /* подчищаем записи старше HIST_KEEP дней, чтобы файл не рос годами */
+    if (old > 0 && lines > old) {
+        static WCHAR keep[32768];
+        WCHAR *o = keep;
+        for (WCHAR *l = buf; *l; l += wcslen(l) + 1) {
+            SYSTEMTIME t = { 0 };
+            int y, m, d, b = 0, c = 0;
+            if (swscanf(l, L"%d-%d-%d=%d,%d", &y, &m, &d, &b, &c) < 4) continue;
+            t.wYear = (WORD)y; t.wMonth = (WORD)m; t.wDay = (WORD)d;
+            if (g_histDay - day_number(&t) > HIST_KEEP) continue;
+            size_t len = wcslen(l) + 1;
+            if (o + len + 1 >= keep + ARRAYSIZE(keep)) break;
+            memcpy(o, l, len * sizeof(WCHAR));
+            o += len;
+        }
+        *o = 0;
+        WritePrivateProfileSectionW(L"History", keep, g_iniPath);
+    }
+}
+
+/* Сдвинуть историю, если наступил новый день. */
+static void hist_roll(void)
+{
+    int today = today_number(), shift = today - g_histDay;
+    if (shift == 0) return;
+    if (shift < 0 || shift >= HIST_DAYS) { hist_load(); return; }
+    for (int i = 0; i < shift; i++) g_histBefore += g_hist[i].blocked;
+    memmove(g_hist, g_hist + shift, sizeof g_hist[0] * (HIST_DAYS - shift));
+    memset(g_hist + HIST_DAYS - shift, 0, sizeof g_hist[0] * shift);
+    g_histDay = today;
+}
+
+static void hist_add(BOOL closed)
+{
+    hist_roll();
+    int i = HIST_DAYS - 1;
+    if (closed) g_hist[i].closed++; else g_hist[i].blocked++;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    WCHAR key[16], val[32];
+    swprintf(key, 16, L"%04d-%02d-%02d", t.wYear, t.wMonth, t.wDay);
+    swprintf(val, 32, L"%d,%d", g_hist[i].blocked, g_hist[i].closed);
+    WritePrivateProfileStringW(L"History", key, val, g_iniPath);
+}
+
+static void hist_clear(void)
+{
+    WritePrivateProfileStringW(L"History", NULL, NULL, g_iniPath);
+    memset(g_hist, 0, sizeof g_hist);
+    g_histBefore = 0;
+    g_histDay = today_number();
+}
+
 static void store_save_int(const WCHAR *key, int value)
 {
     WCHAR s[16];
@@ -47,6 +155,7 @@ static void store_init(void)
     g_cfg.blocked      = store_get_int(L"Blocked", 0);
     g_cfg.closed       = store_get_int(L"Closed", 0);
     g_cfg.monitor      = store_get_int(L"Monitor", 0);
+    hist_load();
 }
 
 #define AZ_MAX_MONITORS 5
@@ -96,5 +205,6 @@ static void count_block(void)
     last = now;
     if (!fresh) return;
     store_save_int(L"Blocked", ++g_cfg.blocked);
+    hist_add(FALSE);
     ui_refresh();
 }

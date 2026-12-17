@@ -12,24 +12,36 @@
 #define C_ACCENT   0xFF0071E3u
 #define C_LINK     0xFF4DA3FFu
 
-#define UI_W       360
+#define C_RED      0xFFFF453Au
+
+#define UI_W       720          /* две колонки: слева статистика, справа настройки */
+#define COL_W      330
 #define UI_PAD      20
 #define UI_ROW      52
 #define UI_RADIUS   16
+#define JOIN_H     142
+#define CHART_H    210
+#define CHART_WEEKS 26
+#define LEFT_DP    (140 + JOIN_H + 16 + CHART_H + 16 + 36)
+#define RIGHT_DP   (20 + (UI_ROW * 2 + 92) + 16 + 96 + 16 + UI_ROW * 2)
 
-enum { H_NONE = -1, H_PROTECT, H_CLOSE, H_DELAY0, H_DELAY1, H_DELAY2, H_DELAY3,
+/* порядок - порядок обхода клавишей Tab */
+enum { H_NONE = -1, H_MIC, H_CAM, H_TAB0, H_TAB1, H_TAB2, H_RESET_NUM, H_RESET_ALL,
+       H_INSTALL, H_PROTECT, H_CLOSE, H_DELAY0, H_DELAY1, H_DELAY2, H_DELAY3,
        H_MON0, H_MON1, H_MON2, H_MON3, H_MON4, H_MON5,
-       H_AUTOSTART, H_UPDATES, H_INSTALL, H_CHECK, H_LOG, H_COUNT };
-enum { TIMER_ANIM = 2 };
+       H_AUTOSTART, H_UPDATES, H_CHECK, H_LOG, H_COUNT };
+enum { TIMER_ANIM = 2, TIMER_DISARM };
 
 static const int DELAYS[4] = { 3, 6, 15, 30 };
 
-static HWND      g_ui;
 static ULONG_PTR g_gdip;
 static int       g_dpi = 96, g_hot = H_NONE, g_down = H_NONE, g_focus = H_NONE;
+static int       g_armed = H_NONE;          /* кнопка сброса ждёт второго нажатия */
 static RECT      g_hit[H_COUNT];
 static float     g_anim[H_COUNT];   /* положение переключателей 0..1 */
 static HFONT     g_fBig, g_fBody, g_fSmall;
+static int       g_chartMode, g_chartHover = -1;
+static struct { int x, y, pitch, cols, first; } g_chart;
 
 static void set_protection(BOOL on);
 static BOOL autostart_get(void);
@@ -37,6 +49,7 @@ static void autostart_set(BOOL on);
 static void open_log(void);
 
 static int px(int dp) { return MulDiv(dp, g_dpi, 96); }
+static float pxf(float dp) { return dp * g_dpi / 96.f; }
 
 static BOOL switch_value(int id)
 {
@@ -55,10 +68,13 @@ static BOOL banner_visible(void)
            g_upd == UPD_INSTALL_FAILED || g_upd == UPD_READY;
 }
 
-static int ui_height_dp(void)
+static int ui_content_dp(void)
 {
-    return 140 + (banner_visible() ? 76 : 0) + (UI_ROW * 2 + 92) + 16 + 96 + 16 + UI_ROW * 2 + 56;
+    int right = RIGHT_DP + (banner_visible() ? 76 : 0);
+    return LEFT_DP > right ? LEFT_DP : right;
 }
+
+static int ui_height_dp(void) { return ui_content_dp() + 56; }
 
 static void ui_refresh(void)
 {
@@ -85,10 +101,9 @@ static void fonts_make(void)
                            CLEARTYPE_QUALITY, 0, face);
 }
 
-static void round_rect(GpGraphics *g, ARGB color, float x, float y, float w, float h, float r)
+static GpPath *rr_path(float x, float y, float w, float h, float r)
 {
     GpPath *p;
-    GpSolidFill *b;
     float d = r * 2;
     GdipCreatePath(FillModeAlternate, &p);
     GdipAddPathArc(p, x, y, d, d, 180, 90);
@@ -96,6 +111,13 @@ static void round_rect(GpGraphics *g, ARGB color, float x, float y, float w, flo
     GdipAddPathArc(p, x + w - d, y + h - d, d, d, 0, 90);
     GdipAddPathArc(p, x, y + h - d, d, d, 90, 90);
     GdipClosePathFigure(p);
+    return p;
+}
+
+static void round_rect(GpGraphics *g, ARGB color, float x, float y, float w, float h, float r)
+{
+    GpPath *p = rr_path(x, y, w, h, r);
+    GpSolidFill *b;
     GdipCreateSolidFill(color, &b);
     GdipFillPath(g, (GpBrush *)b, p);
     GdipDeleteBrush((GpBrush *)b);
@@ -104,16 +126,8 @@ static void round_rect(GpGraphics *g, ARGB color, float x, float y, float w, flo
 
 static void focus_ring(GpGraphics *g, RECT r, int radius)
 {
-    GpPath *p;
     GpPen *pen;
-    float x = r.left + 1.f, y = r.top + 1.f, w = r.right - r.left - 2.f, h = r.bottom - r.top - 2.f;
-    float d = px(radius) * 2.f;
-    GdipCreatePath(FillModeAlternate, &p);
-    GdipAddPathArc(p, x, y, d, d, 180, 90);
-    GdipAddPathArc(p, x + w - d, y, d, d, 270, 90);
-    GdipAddPathArc(p, x + w - d, y + h - d, d, d, 0, 90);
-    GdipAddPathArc(p, x, y + h - d, d, d, 90, 90);
-    GdipClosePathFigure(p);
+    GpPath *p = rr_path(r.left + 1.f, r.top + 1.f, r.right - r.left - 2.f, r.bottom - r.top - 2.f, (float)px(radius));
     GdipCreatePen1(C_LINK, (float)px(2), UnitPixel, &pen);
     GdipDrawPath(g, pen, p);
     GdipDeletePen(pen);
@@ -151,24 +165,307 @@ static const WCHAR *times_word(int n)
     return d >= 2 && d <= 4 && (h < 12 || h > 14) ? L"раза" : L"раз";
 }
 
-/* Один проход: фигуры (dc == NULL) или текст (g == NULL) - GDI и GDI+ не смешиваем. */
-static void draw(GpGraphics *g, HDC dc)
+/* Капсула-кнопка или сегмент: подложка по состоянию наведения и нажатия. */
+static ARGB press_color(int id, ARGB base)
 {
-    memset(g_hit, 0, sizeof g_hit);
-    const int L = px(UI_PAD), R = px(UI_W - UI_PAD);
-    int y = 0;
-    WCHAR buf[128];
+    return g_down == id ? C_LINE : g_hot == id ? C_HOVER : base;
+}
 
-    if (dc) {
-        swprintf(buf, 128, L"%d", g_cfg.blocked);
-        text(dc, g_fBig, C_TEXT, buf, (RECT){ L, px(10), R, px(94) }, DT_CENTER | DT_VCENTER);
-        swprintf(buf, 128, L"%ls отбили Zoom", times_word(g_cfg.blocked));
-        text(dc, g_fBody, C_TEXT, buf, (RECT){ L, px(92), R, px(112) }, DT_CENTER | DT_VCENTER);
-        swprintf(buf, 128, L"Закрыт после конференций: %d", g_cfg.closed);
-        text(dc, g_fSmall, C_MUTED, buf, (RECT){ L, px(112), R, px(130) }, DT_CENTER | DT_VCENTER);
+/* ---------- микрофон и камера ---------- */
+
+static GpPen *icon_pen(ARGB color, float width)
+{
+    GpPen *pen;
+    GdipCreatePen1(color, width, UnitPixel, &pen);
+    GdipSetPenStartCap(pen, LineCapRound);
+    GdipSetPenEndCap(pen, LineCapRound);
+    GdipSetPenLineJoin(pen, LineJoinRound);
+    return pen;
+}
+
+/* Значки 24x24 dp в духе панели Zoom: контур, выключенное перечёркнуто красным. */
+static void draw_icon(GpGraphics *g, BOOL camera, BOOL on, ARGB bg, float cx, float ty)
+{
+    float u = pxf(1);
+    GpPen *pen = icon_pen(C_TEXT, 1.7f * u);
+    if (!camera) {
+        GpPath *p = rr_path(cx - 4.5f * u, ty + 1 * u, 9 * u, 13 * u, 4.5f * u);
+        GdipDrawPath(g, pen, p);
+        GdipDeletePath(p);
+        GdipDrawArc(g, pen, cx - 8 * u, ty - 1 * u, 16 * u, 20 * u, 0, 180);
+        GdipDrawLine(g, pen, cx, ty + 19 * u, cx, ty + 23 * u);
+        GdipDrawLine(g, pen, cx - 4 * u, ty + 23 * u, cx + 4 * u, ty + 23 * u);
+    } else {
+        GpPath *p = rr_path(cx - 11 * u, ty + 6 * u, 15 * u, 12 * u, 3 * u);
+        GdipDrawPath(g, pen, p);
+        GdipDeletePath(p);
+        GpPointF lens[4] = { { cx + 4 * u, ty + 10.5f * u }, { cx + 11 * u, ty + 7 * u },
+                             { cx + 11 * u, ty + 17 * u }, { cx + 4 * u, ty + 13.5f * u } };
+        GdipDrawPolygon(g, pen, lens, 4);
     }
-    y = px(140);
+    GdipDeletePen(pen);
+    if (!on) {
+        GpPen *gap = icon_pen(bg, 4.6f * u), *red = icon_pen(C_RED, 1.9f * u);
+        GdipDrawLine(g, gap, cx - 10 * u, ty + 1 * u, cx + 10 * u, ty + 23 * u);
+        GdipDrawLine(g, red, cx - 10 * u, ty + 1 * u, cx + 10 * u, ty + 23 * u);
+        GdipDeletePen(gap);
+        GdipDeletePen(red);
+    }
+}
 
+static int draw_join(GpGraphics *g, HDC dc, int L, int R, int y)
+{
+    if (g) round_rect(g, C_TILE, (float)L, (float)y, (float)(R - L), (float)px(JOIN_H), (float)px(UI_RADIUS));
+    else text(dc, g_fBody, C_TEXT, L"При входе в конференцию", (RECT){ L + px(16), y + px(8), R - px(16), y + px(40) }, DT_VCENTER);
+    int bw = (R - L - px(32 + 8)) / 2;
+    for (int k = 0; k < 2; k++) {
+        int id = H_MIC + k;
+        BOOL on = k ? g_joinCam : g_joinMic;
+        int bx = L + px(16) + k * (bw + px(8));
+        RECT b = { bx, y + px(44), bx + bw, y + px(108) };
+        g_hit[id] = b;
+        ARGB bg = press_color(id, C_CANVAS);
+        if (g) {
+            round_rect(g, bg, (float)b.left, (float)b.top, (float)bw, (float)(b.bottom - b.top), (float)px(12));
+            draw_icon(g, k, on, bg, (b.left + b.right) / 2.f, b.top + pxf(9));
+            if (g_focus == id) focus_ring(g, b, 12);
+        } else {
+            const WCHAR *label = k ? (on ? L"Камера включена" : L"Камера выключена")
+                                   : (on ? L"Микрофон включён" : L"Микрофон выключен");
+            text(dc, g_fSmall, on ? C_TEXT : C_MUTED, label, (RECT){ b.left, b.top + px(38), b.right, b.top + px(58) }, DT_CENTER | DT_VCENTER);
+        }
+    }
+    if (dc) {
+        const WCHAR *note = g_joinMsg[0] ? g_joinMsg : L"Так их сразу покажет окно перед входом";
+        text(dc, g_fSmall, C_MUTED, note, (RECT){ L + px(16), y + px(112), R - px(16), y + px(132) }, DT_VCENTER | DT_END_ELLIPSIS);
+    }
+    return y + px(JOIN_H);
+}
+
+/* ---------- график ---------- */
+
+static const WCHAR *const MONTHS[12] = { L"янв.", L"февр.", L"март", L"апр.", L"май", L"июнь",
+                                         L"июль", L"авг.", L"сент.", L"окт.", L"нояб.", L"дек." };
+static const WCHAR *const MONTHS_OF[12] = { L"янв.", L"февр.", L"мар.", L"апр.", L"мая", L"июня",
+                                            L"июля", L"авг.", L"сент.", L"окт.", L"нояб.", L"дек." };
+
+static int hist_base(void) { return g_histDay - (HIST_DAYS - 1); }
+
+static int day_blocked(int day)
+{
+    int i = day - hist_base();
+    return day > g_histDay || i < 0 ? 0 : g_hist[i].blocked;
+}
+
+static int day_closed(int day)
+{
+    int i = day - hist_base();
+    return day > g_histDay || i < 0 ? 0 : g_hist[i].closed;
+}
+
+static int week_sum(int c)
+{
+    int s = 0;
+    for (int r = 0; r < 7; r++) s += day_blocked(g_chart.first + c * 7 + r);
+    return s;
+}
+
+/* сколько всего отбили к концу недели c */
+static long week_total(int c)
+{
+    long s = g_histBefore;
+    int last = g_chart.first + c * 7 + 6;
+    for (int d = hist_base(); d <= last && d <= g_histDay; d++) s += day_blocked(d);
+    return s;
+}
+
+static long column_value(int c) { return g_chartMode == 1 ? week_sum(c) : week_total(c); }
+
+static void date_text(WCHAR *buf, int n, int day)
+{
+    SYSTEMTIME t;
+    day_date(day, &t);
+    swprintf(buf, n, L"%d %ls", t.wDay, MONTHS_OF[t.wMonth - 1]);
+}
+
+static ARGB heat(int v, int max)
+{
+    static const ARGB LEVELS[5] = { C_HOVER, 0xFF0A3D6Bu, 0xFF0F5CA8u, 0xFF2F86E6u, 0xFF7DBEFFu };
+    if (v <= 0 || max <= 0) return LEVELS[0];
+    int lv = (v * 4 + max - 1) / max;
+    return LEVELS[lv < 1 ? 1 : lv > 4 ? 4 : lv];
+}
+
+static int draw_chart(GpGraphics *g, HDC dc, int L, int R, int y)
+{
+    WCHAR buf[96], d1[24];
+    hist_roll();
+    if (g) {
+        round_rect(g, C_TILE, (float)L, (float)y, (float)(R - L), (float)px(CHART_H), (float)px(UI_RADIUS));
+        round_rect(g, C_CANVAS, (float)L + px(16), (float)y + px(44), (float)(R - L - px(32)), (float)px(36), (float)px(18));
+    }
+    /* вкладки */
+    static const WCHAR *const TABS[3] = { L"По дням", L"По неделям", L"Всего" };
+    int x0 = L + px(16 + 3), sw = (R - L - px(38)) / 3;
+    for (int k = 0; k < 3; k++) {
+        RECT seg = { x0 + k * sw, y + px(47), x0 + (k + 1) * sw, y + px(77) };
+        g_hit[H_TAB0 + k] = seg;
+        if (g) {
+            if (k == g_chartMode || g_hot == H_TAB0 + k)
+                round_rect(g, k == g_chartMode ? C_ACCENT : C_TILE, (float)seg.left, (float)seg.top, (float)sw, (float)px(30), (float)px(15));
+            if (g_focus == H_TAB0 + k) focus_ring(g, seg, 14);
+        } else {
+            text(dc, g_fSmall, C_TEXT, TABS[k], seg, DT_CENTER | DT_VCENTER);
+        }
+    }
+
+    /* сетка: колонка - неделя (пн..вс), последняя - текущая */
+    int cols = CHART_WEEKS, aL = L + px(16), aR = R - px(16);
+    int pitch = (aR - aL) / cols;
+    SYSTEMTIME today;
+    day_date(g_histDay, &today);
+    g_chart.pitch = pitch;
+    g_chart.cols = cols;
+    g_chart.x = aL + ((aR - aL) - pitch * cols) / 2;
+    g_chart.y = y + px(94);
+    g_chart.first = g_histDay - (today.wDayOfWeek + 6) % 7 - (cols - 1) * 7;
+    int gh = pitch * 7, cell = pitch - (pitch / 5 > 2 ? pitch / 5 : 2);
+    int off = (pitch - cell) / 2;
+
+    if (g) {
+        if (g_chartMode == 0) {
+            int max = 0;
+            for (int d = g_chart.first; d <= g_histDay; d++) if (day_blocked(d) > max) max = day_blocked(d);
+            for (int c = 0; c < cols; c++)
+                for (int r = 0; r < 7; r++) {
+                    int day = g_chart.first + c * 7 + r;
+                    if (day > g_histDay) continue;
+                    float cx = (float)(g_chart.x + c * pitch + off), cy = (float)(g_chart.y + r * pitch + off);
+                    round_rect(g, heat(day_blocked(day), max), cx, cy, (float)cell, (float)cell, cell / 2.f);
+                    if (g_chartHover == c * 7 + r) {
+                        GpPen *pen = icon_pen(C_TEXT, pxf(1.5f));
+                        GdipDrawEllipse(g, pen, cx - pxf(1.5f), cy - pxf(1.5f), cell + pxf(3), cell + pxf(3));
+                        GdipDeletePen(pen);
+                    }
+                }
+        } else {
+            long max = 0;
+            for (int c = 0; c < cols; c++) if (column_value(c) > max) max = column_value(c);
+            for (int c = 0; c < cols; c++) {
+                long v = column_value(c);
+                float bh = max > 0 ? (float)v / max * (gh - px(2)) : 0;
+                if (bh < pxf(3)) bh = pxf(3);
+                ARGB col = v == 0 ? C_HOVER : g_chartHover == c ? 0xFF7DBEFFu : 0xFF2F86E6u;
+                float bx = (float)(g_chart.x + c * pitch + off);
+                round_rect(g, col, bx, g_chart.y + gh - bh, (float)cell, bh, (cell < bh ? cell : bh) / 2.f);
+            }
+        }
+    } else {
+        /* подписи месяцев под неделями, где месяц сменился */
+        int lastX = -10000, ly = g_chart.y + gh + px(4);
+        for (int c = 0; c < cols; c++) {
+            SYSTEMTIME a, b;
+            day_date(g_chart.first + c * 7, &a);
+            BOOL change;
+            if (c == 0) {
+                /* первая колонка подписана, только если до смены месяца далеко */
+                day_date(g_chart.first + 3 * 7, &b);
+                change = a.wMonth == b.wMonth;
+            } else {
+                day_date(g_chart.first + (c - 1) * 7, &b);
+                change = a.wMonth != b.wMonth;
+            }
+            int x = g_chart.x + c * pitch + off;
+            if (!change || x - lastX < px(34)) continue;
+            text(dc, g_fSmall, C_MUTED, MONTHS[a.wMonth - 1], (RECT){ x, ly, x + px(48), ly + px(18) }, DT_LEFT | DT_VCENTER);
+            lastX = x;
+        }
+
+        /* заголовок и подсказка справа: наведённый день/неделя или итог */
+        text(dc, g_fBody, C_TEXT, L"Отбили Zoom", (RECT){ L + px(16), y + px(8), R, y + px(40) }, DT_VCENTER);
+        int h = g_chartHover;
+        if (h >= 0 && g_chartMode == 0) {
+            int day = g_chart.first + h, bl = day_blocked(day), cl = day_closed(day);
+            date_text(d1, 24, day);
+            if (cl) swprintf(buf, 96, L"%ls: %d, закрыт %d", d1, bl, cl);
+            else swprintf(buf, 96, L"%ls: %d %ls", d1, bl, times_word(bl));
+        } else if (h >= 0 && g_chartMode == 1) {
+            date_text(d1, 24, g_chart.first + h * 7);
+            swprintf(buf, 96, L"Неделя с %ls: %ld", d1, column_value(h));
+        } else if (h >= 0) {
+            int end = g_chart.first + h * 7 + 6;
+            date_text(d1, 24, end < g_histDay ? end : g_histDay);
+            swprintf(buf, 96, L"К %ls: %ld", d1, column_value(h));
+        } else if (g_chartMode == 2) {
+            swprintf(buf, 96, L"Всего: %ld", week_total(cols - 1));
+        } else {
+            long sum = 0;
+            for (int c = 0; c < cols; c++) sum += week_sum(c);
+            swprintf(buf, 96, L"За полгода: %ld", sum);
+        }
+        text(dc, g_fSmall, C_MUTED, buf, (RECT){ L + px(120), y + px(8), R - px(16), y + px(40) }, DT_RIGHT | DT_VCENTER);
+    }
+    return y + px(CHART_H);
+}
+
+static int chart_hit(int x, int y)
+{
+    if (!g_chart.pitch) return -1;
+    int dx = x - g_chart.x, dy = y - g_chart.y;
+    if (dx < 0 || dy < 0) return -1;
+    int c = dx / g_chart.pitch, r = dy / g_chart.pitch;
+    if (c >= g_chart.cols || r >= 7) return -1;
+    if (g_chartMode) return c;
+    return g_chart.first + c * 7 + r > g_histDay ? -1 : c * 7 + r;
+}
+
+/* ---------- сброс ---------- */
+
+static int draw_reset(GpGraphics *g, HDC dc, int L, int R, int y)
+{
+    int bw = (R - L - px(8)) / 2;
+    static const WCHAR *const LABELS[2] = { L"Сбросить числа", L"Сбросить всё" };
+    for (int k = 0; k < 2; k++) {
+        int id = H_RESET_NUM + k, bx = L + k * (bw + px(8));
+        RECT b = { bx, y, bx + bw, y + px(36) };
+        g_hit[id] = b;
+        BOOL armed = g_armed == id;
+        if (g) {
+            round_rect(g, armed ? 0xFF3A1C1Bu : press_color(id, C_TILE), (float)b.left, (float)b.top, (float)bw, (float)px(36), (float)px(18));
+            if (g_focus == id) focus_ring(g, b, 17);
+        } else {
+            text(dc, g_fSmall, armed ? C_RED : C_TEXT, armed ? L"Точно? Нажмите ещё раз" : LABELS[k], b, DT_CENTER | DT_VCENTER);
+        }
+    }
+    return y + px(36);
+}
+
+static void reset_numbers(void)
+{
+    g_cfg.blocked = g_cfg.closed = 0;
+    store_save_int(L"Blocked", 0);
+    store_save_int(L"Closed", 0);
+    logf_(L"счётчики сброшены");
+}
+
+static void reset_all(void)
+{
+    reset_numbers();
+    hist_clear();
+    g_cfg.closeAfter = TRUE;    store_save_int(L"CloseAfter", 1);
+    g_cfg.delaySec = 6;         store_save_int(L"DelaySec", 6);
+    g_cfg.checkUpdates = TRUE;  store_save_int(L"CheckUpdates", 1);
+    g_cfg.monitor = 0;          store_save_int(L"Monitor", 0);
+    g_chartMode = 0;            store_save_int(L"ChartMode", 0);
+    set_protection(TRUE);
+    logf_(L"всё сброшено: счётчики, история и настройки");
+}
+
+/* ---------- правая колонка: настройки ---------- */
+
+static int draw_settings(GpGraphics *g, HDC dc, int L, int R, int y)
+{
+    WCHAR buf[128];
     if (banner_visible()) {
         RECT card = { L, y, R, y + px(60) };
         const WCHAR *title, *action = NULL;
@@ -284,6 +581,31 @@ static void draw(GpGraphics *g, HDC dc)
             y += px(92) + px(16);
         }
     }
+    return y;
+}
+
+/* Один проход: фигуры (dc == NULL) или текст (g == NULL) - GDI и GDI+ не смешиваем. */
+static void draw(GpGraphics *g, HDC dc)
+{
+    memset(g_hit, 0, sizeof g_hit);
+    const int L1 = px(UI_PAD), R1 = L1 + px(COL_W), L2 = R1 + px(UI_PAD), R2 = px(UI_W - UI_PAD);
+    WCHAR buf[128];
+
+    /* левая колонка: счётчик, вход в конференцию, график, сброс */
+    if (dc) {
+        swprintf(buf, 128, L"%d", g_cfg.blocked);
+        text(dc, g_fBig, C_TEXT, buf, (RECT){ L1, px(10), R1, px(94) }, DT_CENTER | DT_VCENTER);
+        swprintf(buf, 128, L"%ls отбили Zoom", times_word(g_cfg.blocked));
+        text(dc, g_fBody, C_TEXT, buf, (RECT){ L1, px(92), R1, px(112) }, DT_CENTER | DT_VCENTER);
+        swprintf(buf, 128, L"Закрыт после конференций: %d", g_cfg.closed);
+        text(dc, g_fSmall, C_MUTED, buf, (RECT){ L1, px(112), R1, px(130) }, DT_CENTER | DT_VCENTER);
+    }
+    int y = draw_join(g, dc, L1, R1, px(140));
+    y = draw_chart(g, dc, L1, R1, y + px(16));
+    draw_reset(g, dc, L1, R1, y + px(16));
+
+    /* правая колонка */
+    draw_settings(g, dc, L2, R2, px(20));
 
     /* подвал: слева версия или результат проверки, справа две ссылки */
     const WCHAR *status;
@@ -296,8 +618,8 @@ static void draw(GpGraphics *g, HDC dc)
     HDC m = dc ? dc : GetDC(g_ui);
     int wLog = text_width(m, g_fSmall, L"Журнал"), wCheck = text_width(m, g_fSmall, L"Обновления");
     if (!dc) ReleaseDC(g_ui, m);
-    int fy = y + px(12);
-    g_hit[H_LOG]   = (RECT){ R - wLog - px(16), fy, R, fy + px(32) };
+    int fy = px(ui_content_dp()) + px(12);
+    g_hit[H_LOG]   = (RECT){ R2 - wLog - px(16), fy, R2, fy + px(32) };
     g_hit[H_CHECK] = (RECT){ g_hit[H_LOG].left - wCheck - px(16), fy, g_hit[H_LOG].left, fy + px(32) };
     if (g) {
         for (int id = H_CHECK; id <= H_LOG; id++) {
@@ -308,7 +630,7 @@ static void draw(GpGraphics *g, HDC dc)
             if (g_focus == id) focus_ring(g, r, 15);
         }
     } else {
-        text(dc, g_fSmall, C_MUTED, status, (RECT){ L + px(4), fy, g_hit[H_CHECK].left, fy + px(32) }, DT_VCENTER);
+        text(dc, g_fSmall, C_MUTED, status, (RECT){ L1 + px(4), fy, g_hit[H_CHECK].left, fy + px(32) }, DT_VCENTER);
         text(dc, g_fSmall, C_LINK, L"Обновления", g_hit[H_CHECK], DT_CENTER | DT_VCENTER);
         text(dc, g_fSmall, C_LINK, L"Журнал", g_hit[H_LOG], DT_CENTER | DT_VCENTER);
     }
@@ -348,7 +670,29 @@ static int hit_test(int x, int y)
 
 static void activate_item(int id)
 {
+    if (id == H_RESET_NUM || id == H_RESET_ALL) {
+        /* сброс - со второго нажатия, первое только спрашивает */
+        if (g_armed != id) {
+            g_armed = id;
+            SetTimer(g_ui, TIMER_DISARM, 4000, NULL);
+            ui_refresh();
+            return;
+        }
+        KillTimer(g_ui, TIMER_DISARM);
+        g_armed = H_NONE;
+        if (id == H_RESET_NUM) reset_numbers(); else reset_all();
+    } else if (g_armed != H_NONE) {
+        KillTimer(g_ui, TIMER_DISARM);
+        g_armed = H_NONE;
+    }
     switch (id) {
+    case H_MIC: join_toggle(FALSE); break;
+    case H_CAM: join_toggle(TRUE); break;
+    case H_TAB0: case H_TAB1: case H_TAB2:
+        g_chartMode = id - H_TAB0;
+        g_chartHover = -1;
+        store_save_int(L"ChartMode", g_chartMode);
+        break;
     case H_PROTECT:   set_protection(g_paused); break;
     case H_CLOSE:
         g_cfg.closeAfter = !g_cfg.closeAfter;
@@ -382,6 +726,12 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ERASEBKGND: return 1;
     case WM_DISPLAYCHANGE: InvalidateRect(h, NULL, FALSE); return 0;
     case WM_TIMER: {
+        if (wp == TIMER_DISARM) {
+            KillTimer(h, TIMER_DISARM);
+            g_armed = H_NONE;
+            InvalidateRect(h, NULL, FALSE);
+            return 0;
+        }
         static const int sw[] = { H_PROTECT, H_CLOSE, H_AUTOSTART, H_UPDATES };
         BOOL moving = FALSE;
         for (int i = 0; i < 4; i++) {
@@ -395,13 +745,15 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_MOUSEMOVE: {
         int id = hit_test((short)LOWORD(lp), (short)HIWORD(lp));
-        if (id != g_hot) { g_hot = id; InvalidateRect(h, NULL, FALSE); }
+        int ch = chart_hit((short)LOWORD(lp), (short)HIWORD(lp));
+        if (id != g_hot || ch != g_chartHover) { g_hot = id; g_chartHover = ch; InvalidateRect(h, NULL, FALSE); }
         TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 };
         TrackMouseEvent(&t);
         return 0;
     }
     case WM_MOUSELEAVE:
         g_hot = H_NONE;
+        g_chartHover = -1;
         InvalidateRect(h, NULL, FALSE);
         return 0;
     case WM_LBUTTONDOWN:
@@ -449,7 +801,8 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_DESTROY:
         g_ui = NULL;
-        g_hot = g_down = g_focus = H_NONE;
+        g_hot = g_down = g_focus = g_armed = H_NONE;
+        g_chartHover = -1;
         if (g_gdip) { GdiplusShutdown(g_gdip); g_gdip = 0; }
         SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         return 0;
@@ -483,6 +836,9 @@ static void ui_show(BOOL activate)
         DwmSetWindowAttribute(g_ui, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark);
         g_dpi = (int)GetDpiForWindow(g_ui);
         fonts_make();
+        g_chartMode = store_get_int(L"ChartMode", 0) % 3;
+        join_read();
+        g_joinMsg[0] = 0;
         for (int i = 0; i < H_COUNT; i++) g_anim[i] = switch_value(i) ? 1.f : 0.f;
         RECT r = { 0, 0, px(UI_W), px(ui_height_dp()) };
         AdjustWindowRectExForDpi(&r, style, FALSE, 0, g_dpi);
