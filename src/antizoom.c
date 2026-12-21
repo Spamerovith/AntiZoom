@@ -639,6 +639,7 @@ static void restore_home(void)
 static void meeting_over(void)
 {
     g_inMeeting = FALSE;
+    vol_poll(FALSE);
     g_endSince = 0;
     g_nMeet = 0;
     g_nHidHome = 0;
@@ -915,7 +916,7 @@ static void on_tick(void)
     if (g_connWnd && now < g_connUntil && IsWindow(g_connWnd) && !g_paused) place_on_monitor(g_connWnd);
     else g_connWnd = NULL;
     watch_meeting_windows(now);
-    if (g_inMeeting) vol_tick(now);
+    vol_poll(g_inMeeting);
     check_meeting();
     ensure_timer();
 }
@@ -1150,7 +1151,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);   /* громкость Zoom */
+    vol_start();   /* громкость Zoom: свой поток */
     g_paused = !store_get_int(L"Protect", 1);
     sched_load();
     {

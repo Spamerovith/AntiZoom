@@ -16,7 +16,6 @@ static const GUID AZ_IID_ISimpleAudioVolume    = { 0x87CE5498, 0x68D6, 0x44E5, {
 
 static DWORD     g_volSeen[64];   /* сеансы, которым громкость уже выставлена (хэш идентификатора) */
 static int       g_nVolSeen;
-static ULONGLONG g_volNext;
 
 static DWORD vol_hash(const WCHAR *s)
 {
@@ -101,12 +100,41 @@ static int vol_apply(BOOL all)
     return found;
 }
 
-/* Из таймера: раз в полсекунды подхватить новые сеансы Zoom. */
-static void vol_tick(ULONGLONG now)
+/*
+ * Перебор звуковых устройств и сеансов занимает десятки миллисекунд (вызовы в службу звука),
+ * поэтому громкость выставляет отдельный поток, а окно со ползунком остаётся плавным.
+ * Ползунок только запоминает последнее значение и будит поток; промежуточные значения,
+ * которые поток не успел применить, пропускаются.
+ */
+static HANDLE        g_volEvent;
+static volatile LONG g_volAll, g_volPoll;
+
+static DWORD WINAPI vol_thread(LPVOID p)
 {
-    if (g_cfg.volume < 0 || now < g_volNext) return;
-    g_volNext = now + 500;
-    vol_apply(FALSE);
+    (void)p;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    for (;;) {
+        WaitForSingleObject(g_volEvent, g_volPoll ? 500 : INFINITE);
+        if (InterlockedExchange(&g_volAll, 0)) vol_apply(TRUE);
+        else if (g_volPoll) vol_apply(FALSE);   /* конференция: подхватить новые сеансы Zoom */
+    }
+    return 0;
+}
+
+static void vol_start(void)
+{
+    g_volEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+    HANDLE t = g_volEvent ? CreateThread(NULL, 0, vol_thread, NULL, 0, NULL) : NULL;
+    if (t) CloseHandle(t);
+    else if (g_volEvent) { CloseHandle(g_volEvent); g_volEvent = NULL; }
+}
+
+/* Идёт конференция: раз в полсекунды выставлять громкость новым сеансам Zoom. */
+static void vol_poll(BOOL on)
+{
+    if (!g_volEvent || (LONG)on == g_volPoll) return;
+    InterlockedExchange(&g_volPoll, on && g_cfg.volume >= 0);
+    if (g_volPoll) SetEvent(g_volEvent);
 }
 
 /* Ползунок: новая громкость сразу всем сеансам Zoom; save - записать в настройки. */
@@ -115,7 +143,7 @@ static void vol_set(int v, BOOL save)
     v = v < 0 ? 0 : v > 100 ? 100 : v;
     BOOL changed = v != g_cfg.volume;
     g_cfg.volume = v;
-    if (changed) vol_apply(TRUE);
+    if (changed && g_volEvent) { InterlockedExchange(&g_volAll, 1); SetEvent(g_volEvent); }
     if (save) {
         store_save_int(L"ZoomVolume", v);
         logf_(L"громкость Zoom: %d%%", v);

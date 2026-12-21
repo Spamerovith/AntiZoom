@@ -51,7 +51,7 @@ static BOOL autostart_get(void);
 static void autostart_set(BOOL on);
 static void open_log(void);
 static void vol_set(int v, BOOL save);
-static struct { int x0, x1; } g_volTrack;   /* дорожка ползунка громкости, px */
+static struct { int x0, x1, drag; } g_volTrack;   /* дорожка ползунка громкости и курсор при перетаскивании, px */
 
 static int px(int dp) { return MulDiv(dp, g_dpi, 96); }
 static float pxf(float dp) { return dp * g_dpi / 96.f; }
@@ -533,7 +533,9 @@ static int draw_volume(GpGraphics *g, HDC dc, int L, int R, int y)
     g_hit[H_VOL] = row;
     if (g) {
         round_rect(g, C_TILE, (float)L, (float)y, (float)(R - L), (float)px(VOL_H), (float)px(UI_RADIUS));
-        float kx = x0 + (x1 - x0) * v / 100.f, th = pxf(4);
+        /* при перетаскивании ручка идёт точно за курсором, а не шагами по 1 % */
+        float kx = g_down == H_VOL ? (float)max(x0, min(x1, g_volTrack.drag)) : x0 + (x1 - x0) * v / 100.f;
+        float th = pxf(4);
         round_rect(g, C_OFF, (float)x0, cy - th / 2, (float)(x1 - x0), th, th / 2);
         if (kx > x0) round_rect(g, C_ACCENT, (float)x0, cy - th / 2, kx - x0, th, th / 2);
         float knob = pxf(g_down == H_VOL ? 22 : g_hot == H_VOL ? 21 : 20);
@@ -552,7 +554,8 @@ static void vol_from_x(int x, BOOL save)
 {
     int w = g_volTrack.x1 - g_volTrack.x0;
     if (w <= 0) return;
-    int v = MulDiv(x - g_volTrack.x0, 100, w);
+    g_volTrack.drag = x;
+    int v = MulDiv(max(0, min(w, x - g_volTrack.x0)), 100, w);
     vol_set(v, save);
     InvalidateRect(g_ui, NULL, FALSE);
 }
