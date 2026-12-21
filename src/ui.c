@@ -23,12 +23,13 @@
 #define CHART_H    210
 #define CHART_WEEKS 26
 #define LEFT_DP    (140 + JOIN_H + 16 + CHART_H + 16 + 36)
-#define RIGHT_DP   (20 + (UI_ROW * 2 + 92) + 16 + 96 + 16 + UI_ROW * 2 + 16 + UI_ROW)
+#define VOL_H       76
+#define RIGHT_DP   (20 + (UI_ROW * 2 + 92) + 16 + 96 + 16 + VOL_H + 16 + UI_ROW * 2 + 16 + UI_ROW)
 
 /* порядок - порядок обхода клавишей Tab */
 enum { H_NONE = -1, H_MIC, H_CAM, H_ADMIN, H_ALWAYS, H_TAB0, H_TAB1, H_TAB2, H_RESET_NUM, H_RESET_ALL,
        H_INSTALL, H_PROTECT, H_CLOSE, H_DELAY0, H_DELAY1, H_DELAY2, H_DELAY3,
-       H_MON0, H_MON1, H_MON2, H_MON3, H_MON4, H_MON5,
+       H_MON0, H_MON1, H_MON2, H_MON3, H_MON4, H_MON5, H_VOL,
        H_AUTOSTART, H_UPDATES, H_SCHED, H_CHECK, H_LOG, H_COUNT };
 enum { TIMER_ANIM = 2, TIMER_DISARM };
 
@@ -49,6 +50,8 @@ static void sched_show(void);
 static BOOL autostart_get(void);
 static void autostart_set(BOOL on);
 static void open_log(void);
+static void vol_set(int v, BOOL save);
+static struct { int x0, x1; } g_volTrack;   /* дорожка ползунка громкости, px */
 
 static int px(int dp) { return MulDiv(dp, g_dpi, 96); }
 static float pxf(float dp) { return dp * g_dpi / 96.f; }
@@ -509,12 +512,50 @@ static void reset_all(void)
     g_cfg.delaySec = 6;         store_save_int(L"DelaySec", 6);
     g_cfg.checkUpdates = TRUE;  store_save_int(L"CheckUpdates", 1);
     g_cfg.monitor = 0;          store_save_int(L"Monitor", 0);
+    if (g_cfg.volume >= 0) vol_set(100, TRUE);
     g_chartMode = 0;            store_save_int(L"ChartMode", 0);
     set_protection(TRUE);
     logf_(L"всё сброшено: счётчики, история и настройки");
 }
 
 /* ---------- правая колонка: настройки ---------- */
+
+static int vol_shown(void) { return g_cfg.volume < 0 ? 100 : g_cfg.volume; }
+
+/* Громкость Zoom: заголовок со значением и ползунок; меняется сразу, во время конференции тоже. */
+static int draw_volume(GpGraphics *g, HDC dc, int L, int R, int y)
+{
+    int v = vol_shown();
+    int x0 = L + px(16 + 10), x1 = R - px(16 + 10), cy = y + px(56);
+    g_volTrack.x0 = x0;
+    g_volTrack.x1 = x1;
+    RECT row = { L + px(6), y + px(40), R - px(6), y + px(72) };
+    g_hit[H_VOL] = row;
+    if (g) {
+        round_rect(g, C_TILE, (float)L, (float)y, (float)(R - L), (float)px(VOL_H), (float)px(UI_RADIUS));
+        float kx = x0 + (x1 - x0) * v / 100.f, th = pxf(4);
+        round_rect(g, C_OFF, (float)x0, cy - th / 2, (float)(x1 - x0), th, th / 2);
+        if (kx > x0) round_rect(g, C_ACCENT, (float)x0, cy - th / 2, kx - x0, th, th / 2);
+        float knob = pxf(g_down == H_VOL ? 22 : g_hot == H_VOL ? 21 : 20);
+        round_rect(g, C_TEXT, kx - knob / 2, cy - knob / 2, knob, knob, knob / 2);
+        if (g_focus == H_VOL) focus_ring(g, row, 14);
+    } else {
+        WCHAR buf[32];
+        text(dc, g_fBody, C_TEXT, L"Громкость Zoom", (RECT){ L + px(16), y + px(8), R - px(80), y + px(40) }, DT_VCENTER);
+        swprintf(buf, 32, L"%d %%", v);
+        text(dc, g_fBody, g_cfg.volume < 0 ? C_MUTED : C_TEXT, buf, (RECT){ R - px(96), y + px(8), R - px(16), y + px(40) }, DT_RIGHT | DT_VCENTER);
+    }
+    return y + px(VOL_H + 16);
+}
+
+static void vol_from_x(int x, BOOL save)
+{
+    int w = g_volTrack.x1 - g_volTrack.x0;
+    if (w <= 0) return;
+    int v = MulDiv(x - g_volTrack.x0, 100, w);
+    vol_set(v, save);
+    InvalidateRect(g_ui, NULL, FALSE);
+}
 
 static int draw_settings(GpGraphics *g, HDC dc, int L, int R, int y)
 {
@@ -584,6 +625,7 @@ static int draw_settings(GpGraphics *g, HDC dc, int L, int R, int y)
                 }
             }
             y += px(96 + 16);
+            y = draw_volume(g, dc, L, R, y);
         }
         int first = i == 0 || i == 2;
         if (first && g) {
@@ -818,6 +860,7 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_MOUSEMOVE: {
+        if (g_down == H_VOL) { vol_from_x((short)LOWORD(lp), FALSE); return 0; }
         int id = hit_test((short)LOWORD(lp), (short)HIWORD(lp));
         int ch = chart_hit((short)LOWORD(lp), (short)HIWORD(lp));
         if (id != g_hot || ch != g_chartHover) { g_hot = id; g_chartHover = ch; InvalidateRect(h, NULL, FALSE); }
@@ -834,12 +877,14 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         g_down = hit_test((short)LOWORD(lp), (short)HIWORD(lp));
         g_focus = H_NONE;
         SetCapture(h);
+        if (g_down == H_VOL) vol_from_x((short)LOWORD(lp), FALSE);
         InvalidateRect(h, NULL, FALSE);
         return 0;
     case WM_LBUTTONUP: {
         int was = g_down;
         g_down = H_NONE;
         ReleaseCapture();
+        if (was == H_VOL) { vol_from_x((short)LOWORD(lp), TRUE); return 0; }
         if (was != H_NONE && was == hit_test((short)LOWORD(lp), (short)HIWORD(lp))) activate_item(was);
         else InvalidateRect(h, NULL, FALSE);
         return 0;
@@ -860,8 +905,23 @@ static LRESULT CALLBACK ui_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             InvalidateRect(h, NULL, FALSE);
             return 0;
         }
+        if (g_focus == H_VOL && (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_DOWN || wp == VK_UP ||
+                                 wp == VK_HOME || wp == VK_END)) {
+            int v = vol_shown();
+            v = wp == VK_HOME ? 0 : wp == VK_END ? 100 : v + (wp == VK_RIGHT || wp == VK_UP ? 5 : -5);
+            vol_set(v, TRUE);
+            InvalidateRect(h, NULL, FALSE);
+            return 0;
+        }
         if ((wp == VK_SPACE || wp == VK_RETURN) && g_focus != H_NONE && !IsRectEmpty(&g_hit[g_focus])) {
             activate_item(g_focus);
+            return 0;
+        }
+        break;
+    case WM_MOUSEWHEEL:
+        if (g_hot == H_VOL) {
+            vol_set(vol_shown() + (GET_WHEEL_DELTA_WPARAM(wp) > 0 ? 5 : -5), TRUE);
+            InvalidateRect(h, NULL, FALSE);
             return 0;
         }
         break;

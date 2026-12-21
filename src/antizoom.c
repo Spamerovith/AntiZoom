@@ -181,6 +181,8 @@ static BOOL is_zoom_window(HWND h)
     return TRUE;
 }
 
+#include "volume.c"
+
 static BOOL class_in(const WCHAR *cls, const WCHAR *const *list)
 {
     for (; *list; list++)
@@ -223,6 +225,14 @@ static const WCHAR *const SWITCHER_CLASSES[] = {
     L"MultitaskingViewFrame", L"XamlExplorerHostIslandWindow", L"TaskSwitcherWnd",
     L"ForegroundStaging", NULL };
 
+/* Окно "Connecting..." после зала ожидания: Zoom ставит его посреди основного монитора.
+   Переносим на монитор для конференции, пока оно ещё прозрачное. */
+static const WCHAR *const CONNECTING_CLASSES[] = {
+    L"zCommonConnectingWndClass", L"zConnectingWndClass", L"ZPConnectingWnd", NULL };
+#define CONN_PLACE_MS 5000   /* сколько следить, чтобы Zoom не вернул окно на основной монитор */
+static HWND      g_connWnd;
+static ULONGLONG g_connUntil;
+
 static BOOL is_preview(const WCHAR *cls) { return class_in(cls, PREVIEW_CLASSES); }
 
 static BOOL hwnd_is_preview(HWND h)
@@ -252,13 +262,14 @@ static void ensure_timer(void)
     for (int i = 0; i < g_nGuards; i++)
         if (!g_guards[i].sticky || g_guards[i].shown) active++;
     if (GetTickCount64() < g_watchUntil) active++;
-    BOOL need = active > 0 || g_inMeeting;
+    BOOL conn = GetTickCount64() < g_connUntil;
+    BOOL need = active > 0 || g_inMeeting || conn;
     if (!need) {
         if (g_timerOn) { KillTimer(g_main, TIMER_TICK); g_timerOn = FALSE; }
         return;
     }
     SetTimer(g_main, TIMER_TICK, active ? 15 : g_endSince ? 50 :
-             g_inMeeting && (!g_meetSeen || GetTickCount64() < g_placeUntil) ? 250 : 1000, NULL);
+             conn || (g_inMeeting && (!g_meetSeen || GetTickCount64() < g_placeUntil)) ? 250 : 1000, NULL);
     g_timerOn = TRUE;
 }
 
@@ -826,6 +837,10 @@ static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LO
 
     if (ev == EVENT_OBJECT_CREATE) {
         if (is_preview(cls)) return;
+        if (class_in(cls, CONNECTING_CLASSES)) {
+            if (!g_paused && monitor_at(g_cfg.monitor)) guard_add(h, TRUE);
+            return;
+        }
         if (meeting && !g_paused && !g_engaged) guard_add(h, TRUE);
         else if (class_in(cls, HOME_CLASSES) && should_suppress(FALSE)) guard_add(h, FALSE);
         return;
@@ -841,6 +856,12 @@ static void CALLBACK on_event(HWINEVENTHOOK hook, DWORD ev, HWND h, LONG obj, LO
     }
     if (meeting) note_meeting_window(h);
     if (is_preview(cls)) return;
+    if (class_in(cls, CONNECTING_CLASSES) && !g_paused) {
+        place_on_monitor(h);
+        g_connWnd = h;
+        g_connUntil = GetTickCount64() + CONN_PLACE_MS;
+        ensure_timer();
+    }
     if (g_endSince && !g_paused && g_cfg.closeAfter && class_in(cls, HOME_CLASSES)) {
         hide_home_window(h);
         return;
@@ -891,7 +912,10 @@ static void on_tick(void)
         if (IsWindow(g_raiseWnd) && IsWindowVisible(g_raiseWnd) && !g_paused)
             SetWindowPos(g_raiseWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
+    if (g_connWnd && now < g_connUntil && IsWindow(g_connWnd) && !g_paused) place_on_monitor(g_connWnd);
+    else g_connWnd = NULL;
     watch_meeting_windows(now);
+    if (g_inMeeting) vol_tick(now);
     check_meeting();
     ensure_timer();
 }
@@ -916,6 +940,7 @@ static void on_raw_input(HRAWINPUT hri)
             g_intentZoom = now + INTENT_CLICK_MS;
             guard_release_all();
             g_placeUntil = 0;
+            g_connUntil = 0;   /* пользователь сам двигает окна Zoom - не мешаем */
             if (class_in(cls, MEETING_CLASSES)) g_meetSeen = TRUE;
             if (GetAncestor(GetForegroundWindow(), GA_ROOT) == h) g_engaged = TRUE;
         } else if (is_shell_window(h, cls)) {
@@ -1125,6 +1150,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);   /* громкость Zoom */
     g_paused = !store_get_int(L"Protect", 1);
     sched_load();
     {

@@ -9,6 +9,7 @@ static struct {
     int  blocked;        /* сколько раз отбили Zoom */
     int  closed;         /* сколько раз закрыли Zoom после конференции */
     int  monitor;        /* монитор для конференции: 0 - не менять, 1 - основной, 2.. - слева направо */
+    int  volume;         /* громкость Zoom 0..100; -1 - не трогать (ползунок ещё не двигали) */
 } g_cfg;
 
 static WCHAR g_dataDir[MAX_PATH], g_iniPath[MAX_PATH], g_logPath[MAX_PATH];
@@ -159,6 +160,8 @@ static void store_init(void)
     g_cfg.blocked      = store_get_int(L"Blocked", 0);
     g_cfg.closed       = store_get_int(L"Closed", 0);
     g_cfg.monitor      = store_get_int(L"Monitor", 0);
+    g_cfg.volume       = store_get_int(L"ZoomVolume", -1);
+    if (g_cfg.volume > 100) g_cfg.volume = 100;
     hist_load();
 }
 

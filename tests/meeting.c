@@ -36,7 +36,7 @@
 #define OFF       (-7000)    /* окна Zoom за пределами экрана */
 
 enum { C_JOIN = WM_APP + 10, C_HOME_SHOW, C_WAITING, C_ADMIT, C_CONNECTED, C_SHARE, C_UNSHARE, C_LEAVE, C_TOPMOST,
-       C_PREVIEW, C_PREVIEW_CANCEL, C_PREVIEW_JOIN, C_PREVIEW_HIDE, C_LEAVE_DIALOG, C_PASSCODE };
+       C_PREVIEW, C_PREVIEW_CANCEL, C_PREVIEW_JOIN, C_PREVIEW_HIDE, C_LEAVE_DIALOG, C_PASSCODE, C_CONNWND };
 #define PREVIEW_W 640
 #define PREVIEW_H 480
 
@@ -164,6 +164,14 @@ static LRESULT CALLBACK ctlproc(HWND h, UINT m, WPARAM w, LPARAM l)
         Sleep(300);
         spawn(selfPath, L"--action=reconnect --runaszvideo=TRUE", NULL);
         return 0;
+    case C_CONNWND: {
+        /* окно "Connecting..." после впуска: Zoom ставит его на основной монитор; wp = 1 - закрыть */
+        static HWND c;
+        if (w) { if (c) DestroyWindow(c); c = NULL; return 0; }
+        c = mk(L"zCommonConnectingWndClass", L"Connecting...", WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 360, 260);
+        ShowWindow(c, SW_SHOWNOACTIVATE);
+        return 0;
+    }
     case C_CONNECTED:
         /* окно конференции становится видимым без ShowWindow - события показа нет */
         DestroyWindow(connecting);
@@ -458,6 +466,12 @@ int wmain(int argc, WCHAR **argv)
     if (pv) GetWindowRect(pv, &pr);
     if (target) check(pv && MonitorFromWindow(pv, MONITOR_DEFAULTTONULL) == target, "предпросмотр перенесён на выбранный монитор");
     else puts("  [SKIP] один монитор: перенос на другой монитор не проверить");
+    PostMessageW(join, C_CONNWND, 0, 0);
+    Sleep(1500);
+    HWND cn = find_fake(L"zCommonConnectingWndClass");
+    if (target) check(cn && MonitorFromWindow(cn, MONITOR_DEFAULTTONULL) == target, "окно подключения перенесено на выбранный монитор");
+    PostMessageW(join, C_CONNWND, 1, 0);
+    Sleep(500);
     check(pv && pr.right - pr.left == PREVIEW_W && pr.bottom - pr.top == PREVIEW_H, "размер предпросмотра не изменён");
     check(pv && above(pv, userWnd), "предпросмотр поверх окон, а не спрятан за ними");
     check(pv && !(GetWindowLongPtrW(pv, GWL_EXSTYLE) & WS_EX_NOACTIVATE), "предпросмотр можно активировать");
