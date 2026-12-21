@@ -381,17 +381,41 @@ static void push_back(HWND h)
  * при запуске бывает занят сотни миллисекунд. Поэтому стили меняет отдельный поток,
  * а основной всегда свободен, чтобы мгновенно вернуть фокус.
  */
-enum { W_APPLY = WM_APP + 20, W_RELEASE };
+enum { W_APPLY = WM_APP + 20, W_RELEASE, W_TASKBAR };
+
+/*
+ * Окно, показанное с WS_EX_NOACTIVATE, Windows не добавляет на панель задач, а после
+ * снятия стиля сама не добавляет: окно конференции оставалось без кнопки на панели задач
+ * и в "Приложениях" диспетчера задач. Возвращаем кнопку явно. Только окнам, которым она
+ * положена (видимое, без владельца или с WS_EX_APPWINDOW, не служебное); повторный
+ * AddTab для окна с кнопкой ничего не меняет.
+ */
+static void taskbar_tab(ITaskbarList **tl, HWND h)
+{
+    if (!IsWindow(h) || !IsWindowVisible(h)) return;
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (!(ex & WS_EX_APPWINDOW) && (GetWindow(h, GW_OWNER) || (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE))))
+        return;
+    if (!*tl) {
+        if (FAILED(CoCreateInstance(&CLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskbarList,
+                                    (void **)tl))) { *tl = NULL; return; }
+        if (FAILED(ITaskbarList_HrInit(*tl))) { ITaskbarList_Release(*tl); *tl = NULL; return; }
+    }
+    ITaskbarList_AddTab(*tl, h);
+}
 
 static DWORD WINAPI style_worker(LPVOID ready)
 {
     struct { HWND h; LONG_PTR added; } map[128];
     int n = 0;
+    ITaskbarList *tl = NULL;
     MSG m;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
     SetEvent((HANDLE)ready);
     while (GetMessageW(&m, NULL, 0, 0) > 0) {
         HWND h = (HWND)m.wParam;
+        if (m.message == W_TASKBAR) { taskbar_tab(&tl, h); continue; }
         int i = 0;
         while (i < n && map[i].h != h) i++;
         if (m.message == W_APPLY) {
@@ -414,8 +438,11 @@ static DWORD WINAPI style_worker(LPVOID ready)
             SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & ~add);
             if (add & WS_EX_LAYERED)
                 RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+            if (add & WS_EX_NOACTIVATE) taskbar_tab(&tl, h);
         }
     }
+    if (tl) ITaskbarList_Release(tl);
+    CoUninitialize();
     return 0;
 }
 
@@ -708,6 +735,8 @@ static void note_meeting_window(HWND h)
            в ней уже был - не трогаем ни размер окна, ни монитор */
         g_meetSeen = TRUE;
         g_placeUntil = 0;
+        /* прежняя версия могла оставить окно конференции без кнопки на панели задач */
+        PostThreadMessageW(g_workerId, W_TASKBAR, (WPARAM)h, 0);
         if (!g_inMeeting) logf_(L"идёт конференция, начатая до запуска");
     } else {
         g_meetSeen = g_engaged;

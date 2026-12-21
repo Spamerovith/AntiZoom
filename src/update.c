@@ -3,7 +3,7 @@
  * скачанный exe принимается только если его SHA-256 совпал с тем, что отдаёт GitHub.
  */
 #ifndef APP_VERSION
-#define APP_VERSION "1.5.0"
+#define APP_VERSION "1.5.1"
 #endif
 #define REPO_PATH  "Spamerovith/AntiZoom"
 #define WIDEN2(x)  L##x
